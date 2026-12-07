@@ -1,0 +1,13 @@
+tag,domain,push_angle_deg,mass_n,mass_gt,mass_est,mass_err,mass_nrmse_pct,fric_n,fric_gt,fric_est,fric_err,fric_nrmse_pct
+vel_dirmanip_cond_gripper_closed,placon1.01-woodrough_0.1799,-108.0,1,1.01,1.13712,0.12712,7.186,1,0.1799,0.205591,0.025691,9.329
+vel_dirmanip_cond_gripper_closed,placon1.01-woodrough_0.1799,-126.0,1,1.01,0.765394,-0.244606,13.827,1,0.1799,0.188151,0.008251,2.996
+vel_dirmanip_cond_gripper_closed,placon1.01-woodrough_0.1799,-90.0,1,1.01,1.02778,0.01778,1.005,1,0.1799,0.258164,0.078264,28.418
+vel_dirmanip_seq_gripper_closed,placon1.01-woodrough_0.1799,-126.0,1,1.01,0.739077,-0.270923,15.315,1,0.1799,0.213826,0.033926,12.319
+vel_dirmanip_seq_gripper_closed,placon1.01-woodrough_0.1799,126.0,1,1.01,0.686886,-0.323114,18.265,1,0.1799,0.268582,0.088682,32.201
+vel_dirmanip_seq_gripper_closed,placon1.01-woodrough_0.1799,72.0,1,1.01,1.546916,0.536916,30.351,1,0.1799,0.258751,0.078851,28.631
+vel_manip_cond_gripper_closed,placon1.01-woodrough_0.1799,-108.0,1,1.01,1.015706,0.005706,0.323,1,0.1799,0.204749,0.024849,9.023
+vel_manip_cond_gripper_closed,placon1.01-woodrough_0.1799,-126.0,1,1.01,0.811003,-0.198997,11.249,1,0.1799,0.210864,0.030964,11.243
+vel_manip_cond_gripper_closed,placon1.01-woodrough_0.1799,-72.0,1,1.01,1.546169,0.536169,30.309,1,0.1799,0.216124,0.036224,13.153
+vel_manip_seq_gripper_closed,placon1.01-woodrough_0.1799,-108.0,1,1.01,1.332276,0.322276,18.218,1,0.1799,0.213625,0.033725,12.246
+vel_manip_seq_gripper_closed,placon1.01-woodrough_0.1799,72.0,1,1.01,1.522648,0.512648,28.98,1,0.1799,0.192104,0.012204,4.431
+vel_manip_seq_gripper_closed,placon1.01-woodrough_0.1799,-72.0,1,1.01,1.472814,0.462814,26.162,1,0.1799,0.222441,0.042541,15.447

@@ -1,0 +1,986 @@
+"""
+Real-Franka push data collection, multi-angle, gripper closed and opened.
+
+For every trial (one push angle) the same push is executed twice, first with the
+gripper closed and then with it opened, and each is saved under
+    data/<rand|manual>_multi_angle/<gripper_closed|gripper_opened>/<OBJ_SURFACE_PAIR>/
+
+Per control step it records, for the push:
+    local velocity / acceleration along the push axis
+    manipulability w and directional manipulability w_dir   (kEndEffector)
+    effective mass m_eff and mean translational Lambda      (kFlange, see below)
+    joint configuration q0..q6
+"""
+
+import csv
+import logging
+import os
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+import matplotlib.pyplot as plt
+import numpy as np
+import panda_py
+from panda_py import libfranka, controllers
+
+from .consts import HOSTNAME, USER_NAME, PASSWORD, NUM_ACTION
+from .consts import (FIXED_Z, OBJ_SIZE, OBJ_SURFACE_PAIR, M_GT, MU_GT,
+                               OBJ, USE_MANUAL_ACTIONS, GRIPPER_MODE)
+
+log = logging.getLogger(__name__)
+
+# =============================================================================
+# 1. CONFIGURATION
+# =============================================================================
+username = USER_NAME
+password = PASSWORD
+
+NUM_RANDOM_TRIALS = 10
+
+# Output root: always <this script's folder>/data, whatever folder the script is
+# launched from (e.g. `python -m active_proppush.collect_multi_angle_data` from ~/panda-py).
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+# Gripper states executed for every trial, in this order (True = closed,
+# False = opened). Set by GRIPPER_MODE in consts.py: "closed", "opened" or "both".
+_GRIPPER_STATES = {"closed": (True,), "opened": (False,), "both": (True, False)}
+if GRIPPER_MODE not in _GRIPPER_STATES:
+    raise ValueError(f"consts.GRIPPER_MODE must be one of {list(_GRIPPER_STATES)}, "
+                     f"got {GRIPPER_MODE!r}")
+GRIPPER_STATES = _GRIPPER_STATES[GRIPPER_MODE]
+# Opening width in m. None = fully open, i.e. the gripper's own max_width as
+# reported by libfranka (about 0.08 m for the Franka Hand).
+GRIPPER_OPEN_WIDTH = None
+
+# =============================================================================
+# ACTION SOURCE
+#
+# False -> a0 sampled from +/-[0.3, 0.7], reproducible via RANDOM_SEED.
+# True  -> a0 taken from MANUAL_A0 in order, so trial N is the SAME push angle in
+#          every object-surface folder. That makes the per-angle comparison across
+#          objects exact: the eval scripts group by PUSH_ANGLE_DEG, and with random
+#          sampling two folders only share angles because they share a seed.
+#
+# push angle [deg] = a0 * 180. The default list is 5 magnitudes x 2 signs, evenly
+# spaced over the same band the random sampler draws from:
+#     0.30 -> 54 deg      0.40 -> 72 deg      0.50 -> 90 deg (lateral)
+#     0.60 -> 108 deg     0.70 -> 126 deg
+# =============================================================================
+_MAG = [0.30, 0.40, 0.50, 0.60, 0.70]
+# _MAG = [0.30, 0.30, 0.30, 0.30, 0.30]
+# _MAG = [0.60, 0.60, 0.60, 0.60, 0.60]
+MANUAL_A0 = [-m for m in _MAG] + _MAG          # 10 values, negative side first
+
+# a1 is only applied when NUM_ACTION == 2 (it sets the yaw offset in Phase 2); with
+# NUM_ACTION == 1 it is recorded but unused. None keeps it random.
+MANUAL_A1 = None
+
+# Seed for the random action sampling (a0 / a1). Fixing this makes the whole
+# sequence of trials in a session reproducible.
+RANDOM_SEED = 42
+
+# --- Geometry ---
+# OBJ_POS = np.array([0.3, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
+OBJ_POS = np.array([0.4, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
+
+
+# --- Push & data collection ---
+V_PUSH_SPEED = 0.08          # m/s
+PUSH_AXIS_IDX = 2            # 0=X, 1=Y, 2=Z (we push along local Z)
+
+SET_VELOCITY_DURATION = 1.5  # s
+V_PUSHSET_SPEED = 0.1        # m/s
+SETTLE_TIME = 3.0            # s, pause after the set phase
+
+PUSH_VELOCITY_DURATION = 3.0  # s
+DT = 0.01
+SMOOTHING_WINDOW = 1
+
+# =============================================================================
+# OPERATIONAL-SPACE INERTIA CHANNELS  (vel_osim_seq / vel_eff_seq)
+#
+# Recorded per control step, mirroring task_space_all_continuous_actions_phypush.py:
+#     Lambda   = (J M^-1 J^T)^-1                     6x6, J in [linear, angular] rows
+#     eff_mass = 1 / (u^T Lambda^-1 u)               u = push direction, angular half 0
+#     osim_lam = mean(diag(Lambda[0:3, 0:3]))        direction-free translational level
+#
+# REFERENCE FRAME MATTERS HERE, unlike for w and w_dir. det(J J^T) and w_dir are
+# unchanged when the Jacobian's reference point moves, but J M^-1 J^T is not:
+# moving the point by r changes the linear rows by -[r] times the angular rows.
+#
+# Simulation takes the Jacobian at the panda_hand BODY ORIGIN, which in the Franka
+# URDF sits at the flange. libfranka's kEndEffector is the flange plus the
+# Desk-configured F_T_EE (about 10 cm further out for the Franka Hand); kFlange is
+# the matching point. The first push prints both so the difference is visible.
+#
+# M(q) comes from libfranka's dynamic model and includes the end-effector load
+# configured in Desk; simulation's includes the URDF hand and finger links.
+# =============================================================================
+KIN_FRAME = libfranka.Frame.kEndEffector   # control, velocity, w, w_dir
+INERTIA_FRAME = libfranka.Frame.kFlange    # m_eff, Lambda
+
+# Joint configuration q (7 arm joints, rad), from the SAME state snapshot as the
+# Jacobian and mass matrix. Matches simulation's arm_q{j}.
+NUM_ARM_JOINTS = 7
+JOINT_COLS = [f"q{j}" for j in range(NUM_ARM_JOINTS)]
+
+# Impact / window layout (unchanged from the original collector).
+T_BEFORE, T_AFTER = -3, 57
+WINDOW_LEN = T_AFTER - T_BEFORE             # 60
+CTX_LEN = 100
+PAD_BEFORE_INF = 20
+IMPACT_SKIP = 100                           # steps ignored at each end of the push
+ACC_SEARCH_RADIUS = 20
+
+
+def _validate_config():
+    if not USE_MANUAL_ACTIONS:
+        return
+    if NUM_RANDOM_TRIALS > len(MANUAL_A0):
+        raise ValueError(
+            f"NUM_RANDOM_TRIALS={NUM_RANDOM_TRIALS} exceeds len(MANUAL_A0)="
+            f"{len(MANUAL_A0)}. Add entries or lower the trial count.")
+    if MANUAL_A1 is not None and len(MANUAL_A1) != len(MANUAL_A0):
+        raise ValueError("MANUAL_A1 must be the same length as MANUAL_A0.")
+    bad = [a for a in MANUAL_A0 if not (0.25 <= abs(a) <= 0.75)]
+    if bad:
+        # Outside this band the push-set pose tends to be unreachable, which shows
+        # up as skipped trials rather than an error.
+        print(f"[WARNING] MANUAL_A0 entries outside +/-[0.25, 0.75]: {bad}")
+
+
+def _print_action_plan():
+    print(f"Gripper state(s) per angle: {GRIPPER_MODE} "
+          f"({', '.join('closed' if g else 'opened' for g in GRIPPER_STATES)})")
+    if USE_MANUAL_ACTIONS:
+        print(f"Manual action set: {NUM_RANDOM_TRIALS} of {len(MANUAL_A0)} entries")
+        for i in range(NUM_RANDOM_TRIALS):
+            a = MANUAL_A0[i]
+            print(f"   trial {i+1:2d}  a0={a:+.4f}  ->  {np.degrees(a * np.pi):+7.2f} deg")
+    else:
+        print(f"Random action sampling, seeded with RANDOM_SEED={RANDOM_SEED}")
+
+
+_validate_config()
+_print_action_plan()
+
+
+# =============================================================================
+# 2. KINEMATICS / DYNAMICS HELPERS
+# =============================================================================
+def jacobian(model, state, frame=KIN_FRAME):
+    """6x7 zero Jacobian, [linear; angular] rows. libfranka is column-major."""
+    return np.array(model.zero_jacobian(frame, state)).reshape((6, 7), order='F')
+
+
+def mass_matrix(model, state):
+    """Joint-space inertia M(q), 7x7 (column-major from libfranka)."""
+    return np.array(model.mass(state)).reshape((7, 7), order='F')
+
+
+def manipulability(J, eps=1e-6):
+    """Yoshikawa w = sqrt(det(J J^T)), regularized."""
+    return float(np.sqrt(max(0.0, np.linalg.det(J @ J.T + eps * np.eye(6)))))
+
+
+def directional_manipulability(J, u_spatial, eps=1e-6):
+    """w_dir(u) = 1 / sqrt(u^T (J J^T)^-1 u), for unit u.
+
+    Radius of the velocity manipulability ellipsoid along u. u is [linear; angular]
+    with a zero angular half, which makes w_dir invariant to the Jacobian's
+    reference point -- kEndEffector here and panda_hand in simulation agree.
+    """
+    JJt = J @ J.T + eps * np.eye(6)
+    u = u_spatial / (np.linalg.norm(u_spatial) + 1e-12)
+    try:
+        y = np.linalg.solve(JJt, u)
+    except np.linalg.LinAlgError:
+        y = np.linalg.pinv(JJt) @ u
+    return float(1.0 / np.sqrt(max(float(u @ y), eps)))
+
+
+def operational_space_inertia(J, M, u_spatial=None, eps=1e-6):
+    """Lambda^-1 = J M^-1 J^T (+eps I), and m_eff(u) = 1 / (u^T Lambda^-1 u).
+
+    Mirrors _operational_space_inertia in the simulation task, including eps and
+    the 0.0 sentinel for a failed m_eff.
+    """
+    lam_inv = J @ np.linalg.solve(M, J.T) + eps * np.eye(6)
+    m_eff = None
+    if u_spatial is not None:
+        u = u_spatial / (np.linalg.norm(u_spatial) + 1e-12)
+        m_eff = 1.0 / max(float(u @ lam_inv @ u), eps)
+        if not np.isfinite(m_eff):
+            m_eff = 0.0
+    return lam_inv, m_eff
+
+
+def inertia_channels(model, state, u_spatial, frame=INERTIA_FRAME):
+    """(eff_mass, osim_lam) for one control step."""
+    J = jacobian(model, state, frame)
+    lam_inv, m_eff = operational_space_inertia(J, mass_matrix(model, state), u_spatial)
+    try:
+        lam_mean = float(np.mean(np.diag(np.linalg.inv(lam_inv))[0:3]))
+    except np.linalg.LinAlgError:
+        lam_mean = 0.0
+    return m_eff, (lam_mean if np.isfinite(lam_mean) else 0.0)
+
+
+def push_direction(R_pushset):
+    """Push direction as a spatial [linear; angular] unit vector, angular half zero.
+
+    The controller commands zero angular velocity, so a configuration that can
+    only translate along the push axis by also rotating is genuinely bad for it,
+    and w_dir / m_eff should report that.
+    """
+    u = np.zeros(6)
+    u[0:3] = R_pushset @ np.array([0.0, 0.0, 1.0])
+    u[0:3] /= np.linalg.norm(u[0:3]) + 1e-12
+    return u
+
+
+def local_twist_command(R, speed):
+    """World-frame 6D twist for a pure translation along the local Z axis."""
+    return np.concatenate([R @ np.array([0.0, 0.0, speed]), np.zeros(3)])
+
+
+# =============================================================================
+# 3. POSE GENERATION & IK
+# =============================================================================
+def get_pose_from_actions(action_0, action_1, x_dir):
+    push_angle = action_0 * np.pi
+    yaw_offset = action_1 * 0.5
+
+    if OBJ == "cube":
+        r = (OBJ_SIZE / 2.0) * 1.414 + 0.12
+    else:
+        r = (OBJ_SIZE / 2.0) + 0.14
+    push_start = OBJ_POS + np.array([r * np.cos(push_angle), r * np.sin(push_angle), 0.0])
+    push_start[2] = FIXED_Z
+
+    approach = OBJ_POS - push_start
+    yaw = np.arctan2(approach[1], approach[0]) + yaw_offset
+
+    x_ee = np.array([0.0, 0.0, x_dir])
+    z_ee = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+    y_ee = np.cross(z_ee, x_ee)
+
+    pose = np.eye(4)
+    pose[0:3, 0] = x_ee
+    pose[0:3, 1] = y_ee
+    pose[0:3, 2] = z_ee
+    pose[0:3, 3] = push_start
+    return pose
+
+
+def solve_ik_robust(target_pose, curr_q):
+    """Closest valid IK solution to curr_q, searching over the q7 redundancy."""
+    q0 = np.asarray(curr_q, dtype=np.float64)
+    candidates = []
+
+    q = panda_py.ik(target_pose, q_init=q0, q_7=float(q0[6]))
+    if q is not None and not np.isnan(q).any():
+        candidates.append(np.asarray(q).reshape(7))
+
+    for q7 in np.linspace(-2.8, 2.8, num=20):
+        for sol in panda_py.ik_full(target_pose, q_init=q0, q_7=q7):
+            if not np.isnan(sol).any():
+                candidates.append(np.asarray(sol).reshape(7))
+
+    if not candidates:
+        return None
+    best = min(candidates, key=lambda s: np.linalg.norm(s - q0))
+    return best.reshape((7, 1))
+
+
+# =============================================================================
+# 4. ROBOT MOTION PRIMITIVES
+# =============================================================================
+def move_to_ik(panda, pose, speed_factor, label):
+    """IK + joint move. Returns False (and does not move) if unreachable."""
+    q = solve_ik_robust(pose, panda.get_state().q)
+    if q is None:
+        print(f"{label}: pose unreachable.")
+        return False
+    print(f"{label}: moving...")
+    panda.move_to_joint_position(q, speed_factor=speed_factor)
+    time.sleep(0.5)
+    return True
+
+
+def move_to_pushset(panda, a0, a1, x_dir):
+    """Phase 1 (base pose) and, if NUM_ACTION == 2, Phase 2 (yaw offset)."""
+    if not move_to_ik(panda, get_pose_from_actions(a0, 0.0, x_dir), 0.2,
+                      "Phase 1 (base pushset)"):
+        return False
+    if NUM_ACTION == 2:
+        print(f"Phase 2: yaw offset {a1 * 0.5:+.3f} rad")
+        if not move_to_ik(panda, get_pose_from_actions(a0, a1, x_dir), 0.1,
+                          "Phase 2 (yaw offset)"):
+            return False
+    return True
+
+
+def gripper_open_width(gripper):
+    """Target width for the opened state: GRIPPER_OPEN_WIDTH, or fully open."""
+    if GRIPPER_OPEN_WIDTH is not None:
+        return float(GRIPPER_OPEN_WIDTH)
+    width = float(gripper.read_once().max_width)
+    print(f"Gripper max width: {width:.4f} m (used for the opened state)")
+    return width
+
+
+def set_gripper(gripper, closed, open_width):
+    """Close fully, or open to open_width.
+
+    Closing with nothing between the fingers makes grasp() report a failed grasp,
+    which is expected and ignored. Opening uses move(), which just goes to a width.
+    """
+    try:
+        if closed:
+            gripper.grasp(width=0.0, speed=0.1, force=20.0,
+                          epsilon_inner=0.1, epsilon_outer=0.1)
+        else:
+            gripper.move(open_width, 0.1)
+    except Exception as e:  # libfranka raises on "no object grasped"
+        print(f"Gripper {'close' if closed else 'open'}: ignoring libfranka warning: {e}")
+    if not closed:
+        width = float(gripper.read_once().width)
+        if width < open_width - 0.005:
+            print(f"  [WARNING] gripper only opened to {width:.4f} m "
+                  f"(target {open_width:.4f} m)")
+
+
+def run_velocity_phase(panda, model, twist_world, duration, on_step=None):
+    """Cartesian velocity control along a fixed world twist for `duration` s.
+
+    The command is sent FIRST each tick, then on_step(state, J) does any logging,
+    so heavier per-step computation does not delay the command. The controller is
+    always stopped, even if on_step raises.
+
+    Returns the worst per-tick compute time in seconds.
+    """
+    ctrl = controllers.IntegratedVelocity()
+    panda.start_controller(ctrl)
+    worst = 0.0
+    try:
+        with panda.create_context(frequency=1 / DT) as ctx:
+            t_start = time.monotonic()
+            while ctx.ok() and time.monotonic() - t_start <= duration:
+                t_tick = time.monotonic()
+                state = panda.get_state()
+                J = jacobian(model, state)
+                ctrl.set_control(np.linalg.pinv(J) @ twist_world)
+                if on_step is not None:
+                    on_step(state, J)
+                worst = max(worst, time.monotonic() - t_tick)
+    finally:
+        panda.stop_controller()
+    return worst
+
+
+# =============================================================================
+# 5. PUSH RECORDING
+# =============================================================================
+@dataclass
+class PushRecord:
+    """Per-step histories of one push. All lists are appended in the same tick."""
+    vel: list = field(default_factory=list)      # (6,) local twist, smoothed
+    acc: list = field(default_factory=list)      # (6,)
+    w: list = field(default_factory=list)
+    w_dir: list = field(default_factory=list)
+    meff: list = field(default_factory=list)
+    lam: list = field(default_factory=list)
+    q: list = field(default_factory=list)        # (7,)
+
+    def __len__(self):
+        return len(self.vel)
+
+    def validate(self):
+        lengths = {k: len(v) for k, v in vars(self).items()}
+        if len(set(lengths.values())) != 1:
+            raise ValueError(f"PushRecord channels are not step-aligned: {lengths}")
+
+
+class PushLogger:
+    """on_step callback for run_velocity_phase that fills a PushRecord."""
+
+    def __init__(self, model, R_pushset, u_push):
+        self.model = model
+        self.R = R_pushset
+        self.u = u_push
+        self.rec = PushRecord()
+        self._buf = deque(maxlen=SMOOTHING_WINDOW)
+        self._prev = None
+
+    def __call__(self, state, J):
+        rec = self.rec
+        rec.w.append(manipulability(J))
+        rec.w_dir.append(directional_manipulability(J, self.u))
+        m_eff, lam = inertia_channels(self.model, state, self.u)
+        rec.meff.append(m_eff)
+        rec.lam.append(lam)
+        rec.q.append(np.array(state.q, dtype=float)[:NUM_ARM_JOINTS])
+
+        twist = J @ np.asarray(state.dq)
+        local = np.concatenate([self.R.T @ twist[0:3], self.R.T @ twist[3:6]])
+        self._buf.append(local)
+        vel = np.mean(self._buf, axis=0)
+        # First sample has no predecessor: report zero rather than v/DT. The impact
+        # search skips the first IMPACT_SKIP steps either way.
+        acc = np.zeros(6) if self._prev is None else (vel - self._prev) / DT
+        self._prev = vel.copy()
+        rec.vel.append(vel)
+        rec.acc.append(acc)
+
+
+def print_initial_state(model, state, u_push, run_checks):
+    J = jacobian(model, state)
+    w, w_dir = manipulability(J), directional_manipulability(J, u_push)
+    m_eff, lam = inertia_channels(model, state, u_push)
+    print(f"Initial Manipulability      (w):     {w:.5f}")
+    print(f"Initial Directional Manip   (w_dir): {w_dir:.5f}")
+    print(f"Initial Effective Mass      (m_eff): {m_eff:.4f} kg")
+    print(f"Initial Mean Lambda_ii      (lam):   {lam:.4f} kg")
+    if not run_checks:
+        return
+
+    # M must be symmetric positive definite, as simulation asserts.
+    M = mass_matrix(model, state)
+    eig = np.linalg.eigvalsh(M)
+    asym = float(np.max(np.abs(M - M.T)))
+    print(f"  [check] M(q) asymmetry {asym:.2e}, eigenvalues "
+          f"[{eig.min():.4f}, {eig.max():.4f}]")
+    if asym > 1e-4 or eig.min() <= 0:
+        raise RuntimeError("libfranka mass matrix is not symmetric positive definite; "
+                           "the inertia channels would be garbage.")
+    # How much the reference point matters, on this configuration.
+    me_ee, lam_ee = inertia_channels(model, state, u_push, frame=KIN_FRAME)
+    print(f"  [check] m_eff  {INERTIA_FRAME}: {m_eff:.4f}  {KIN_FRAME}: {me_ee:.4f} kg")
+    print(f"  [check] Lambda {INERTIA_FRAME}: {lam:.4f}  {KIN_FRAME}: {lam_ee:.4f} kg")
+    # sqrt(lam_min) <= w_dir <= sqrt(lam_max); outside means u's row order is wrong.
+    ev = np.linalg.eigvalsh(J @ J.T)
+    print(f"  [check] sqrt(lam_min)={np.sqrt(max(ev[0], 0)):.5f} <= "
+          f"w_dir={w_dir:.5f} <= sqrt(lam_max)={np.sqrt(ev[-1]):.5f}")
+
+
+UNREACHABLE, SAVED, NOT_SAVED = "unreachable", "saved", "not_saved"
+
+
+def run_push_trial(panda, gripper, model, trial, a0, a1, x_dir, action_source,
+                   gripper_closed, run_checks, open_width,
+                   save_dir=DATA_DIR, on_saved=None):
+    """One full push for one gripper state.
+
+    Returns UNREACHABLE if a pose could not be reached (the robot did not push),
+    otherwise SAVED or NOT_SAVED depending on whether the push produced data.
+
+    save_dir  root the data folders are created under (default DATA_DIR).
+    on_saved  optional callback(result) run after a push is saved, with the dict
+              process_and_save_data returns (collect_estimate.py uses it to run
+              the estimators). It runs while the robot is stationary, and an
+              exception in it is reported but never stops data collection.
+    """
+    tag = "GRIPPER CLOSED" if gripper_closed else "GRIPPER OPENED"
+    print(f"\n----- {tag} -----")
+
+    # Phase 1, gripper, then the set phase that nudges into the pushset.
+    if not move_to_ik(panda, get_pose_from_actions(a0, 0.0, x_dir), 0.2,
+                      "Phase 1 (base pushset)"):
+        return UNREACHABLE
+    set_gripper(gripper, gripper_closed, open_width)
+    R_set = panda.get_pose()[0:3, 0:3]
+    run_velocity_phase(panda, model, local_twist_command(R_set, V_PUSHSET_SPEED),
+                       SET_VELOCITY_DURATION)
+    time.sleep(SETTLE_TIME)
+
+    # Back to the pushset (and the yaw offset, if used).
+    if not move_to_pushset(panda, a0, a1, x_dir):
+        return UNREACHABLE
+
+    # Phase 3: the recorded push, along the pushset frame captured once here.
+    print("Phase 3: executing push...")
+    R_pushset = panda.get_pose()[0:3, 0:3]
+    u_push = push_direction(R_pushset)
+    print_initial_state(model, panda.get_state(), u_push, run_checks)
+
+    logger = PushLogger(model, R_pushset, u_push)
+    worst_tick = run_velocity_phase(
+        panda, model, local_twist_command(R_pushset, V_PUSH_SPEED),
+        PUSH_VELOCITY_DURATION, on_step=logger)
+    if worst_tick > DT:
+        print(f"  [WARNING] slowest control tick took {1e3 * worst_tick:.1f} ms "
+              f"(> {1e3 * DT:.0f} ms period)")
+
+    result = process_and_save_data(logger.rec, run_id=trial, action_0=a0, action_1=a1,
+                                   x_dir=x_dir, action_source=action_source,
+                                   save_dir=save_dir, gripper_closed=gripper_closed)
+    if result and on_saved is not None:
+        try:
+            on_saved(result)
+        except Exception:                                   # noqa: BLE001
+            log.exception("on_saved callback failed; the push data is saved, "
+                          "collection continues")
+    return SAVED if result else NOT_SAVED
+
+
+# =============================================================================
+# 6. DATA PROCESSING & SAVING
+# =============================================================================
+def find_impact_peak(vel_axis, acc_axis):
+    """Two-stage: velocity minimum, then the acceleration spike near it."""
+    n = len(vel_axis)
+    if n <= 2 * IMPACT_SKIP:
+        return int(np.argmin(acc_axis))
+    t_vel = int(np.argmin(vel_axis[IMPACT_SKIP:-IMPACT_SKIP])) + IMPACT_SKIP
+    lo = max(0, t_vel - ACC_SEARCH_RADIUS)
+    hi = min(n, t_vel + ACC_SEARCH_RADIUS)
+    t_acc = int(np.argmin(acc_axis[lo:hi])) + lo
+    print(f"t_peak_vel (Velocity Drop): {t_vel}")
+    print(f"t_peak_acc (Impact Spike):  {t_acc}")
+    return t_acc
+
+
+def window_bounds(t_peak, total_steps):
+    """(inf_start, inf_end, ctx_start, ctx_end), absolute step indices."""
+    inf_start = max(0, t_peak + T_BEFORE)
+    inf_end = inf_start + WINDOW_LEN
+    if inf_end > total_steps:
+        shift = inf_end - total_steps
+        inf_start, inf_end = inf_start - shift, inf_end - shift
+
+    ctx_start = max(0, inf_start - PAD_BEFORE_INF)
+    ctx_end = ctx_start + CTX_LEN
+    if ctx_end > total_steps:
+        ctx_end = total_steps
+        ctx_start = max(0, ctx_end - CTX_LEN)
+    return inf_start, inf_end, ctx_start, ctx_end
+
+
+def extreme(x, lo=0, hi=None, mode="min"):
+    """(value, absolute step) of the min or max of x[lo:hi]."""
+    seg = x[lo:hi]
+    i = int(np.argmin(seg) if mode == "min" else np.argmax(seg))
+    return float(seg[i]), lo + i
+
+
+def _write_csv(path, header, rows):
+    with open(path, mode='w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
+def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
+                          action_source="random", save_dir=DATA_DIR,
+                          gripper_closed=True):
+    """Find the impact, cut the windows, and save CSVs, metadata and a plot.
+
+    Worst manipulability is the MINIMUM over the 60-step inference window (what
+    PhyPush's dataset.py uses); the whole-push minimum is kept for reference. For
+    the inertial channels the adverse moment is the MAXIMUM.
+
+    Returns True on success.
+    """
+    rec.validate()
+    vel = np.asarray(rec.vel)
+    acc = np.asarray(rec.acc)
+    w = np.asarray(rec.w)
+    w_dir = np.asarray(rec.w_dir)
+    meff = np.asarray(rec.meff, dtype=float)
+    lam = np.asarray(rec.lam, dtype=float)
+    q = np.asarray(rec.q, dtype=float).reshape(-1, NUM_ARM_JOINTS)
+    n = len(vel)
+
+    if n < CTX_LEN:
+        print(f"Not enough data (Total Steps: {n}). Need at least {CTX_LEN}.")
+        return False
+
+    t_peak = find_impact_peak(vel[:, PUSH_AXIS_IDX], acc[:, PUSH_AXIS_IDX])
+    print(f"--- Final Anchored Impact Peak at Step {t_peak} ---")
+    inf_s, inf_e, ctx_s, ctx_e = window_bounds(t_peak, n)
+
+    # --- worst values ---
+    w_min, w_min_step = extreme(w, inf_s, inf_e, "min")
+    wd_min, wd_min_step = extreme(w_dir, inf_s, inf_e, "min")
+    w_min_full, w_min_full_step = extreme(w, mode="min")
+    wd_min_full, wd_min_full_step = extreme(w_dir, mode="min")
+    me_max, me_max_step = extreme(meff, inf_s, inf_e, "max")
+    lam_max, lam_max_step = extreme(lam, inf_s, inf_e, "max")
+    me_max_full, _ = extreme(meff, mode="max")
+    lam_max_full, _ = extreme(lam, mode="max")
+
+    print("--- Worst over the 60-step window ---")
+    print(f"      w      {w_min:.5f} at step {w_min_step} (window-local {w_min_step - inf_s})")
+    print(f"      w_dir  {wd_min:.5f} at step {wd_min_step} (window-local {wd_min_step - inf_s})")
+    print(f"      m_eff  {me_max:.4f} kg (window max, step {me_max_step}), "
+          f"whole push {me_max_full:.4f}")
+    print(f"      Lambda {lam_max:.4f} kg (window max, step {lam_max_step}), "
+          f"whole push {lam_max_full:.4f}")
+    print("--- Whole push, for reference ---")
+    print(f"      w      {w_min_full:.5f} at step {w_min_full_step}")
+    print(f"      w_dir  {wd_min_full:.5f} at step {wd_min_full_step}")
+
+    win = slice(inf_s, inf_e)
+    n_bad = int(np.sum(~np.isfinite(meff[win]) | (meff[win] <= 0))
+                + np.sum(~np.isfinite(lam[win]) | (lam[win] <= 0)))
+    if n_bad:
+        print(f"  [WARNING] {n_bad} zero / non-finite inertia samples inside the "
+              f"window. The log-transformed variants cannot use this push cleanly.")
+
+    # --- directories ---
+    condition_folder = {"random": "rand_multi_angle",
+                        "manual": "manual_multi_angle"}[action_source]
+    gripper_folder = "gripper_closed" if gripper_closed else "gripper_opened"
+    pair_dir = os.path.join(save_dir, condition_folder, gripper_folder, OBJ_SURFACE_PAIR)
+    vis_dir = os.path.join(pair_dir, "vis")
+    csv_dir = os.path.join(pair_dir, "csv")
+    os.makedirs(vis_dir, exist_ok=True)
+    os.makedirs(csv_dir, exist_ok=True)
+
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    base = f"trial{run_id}_{timestamp}"
+    ax = PUSH_AXIS_IDX
+
+    # --- CSV 1: full sequence ---
+    _write_csv(
+        os.path.join(csv_dir, f"{base}_full.csv"),
+        ['step', 'v_local_z', 'a_local_z', 'manipulability', 'dir_manipulability',
+         'eff_mass', 'osim_lam', *JOINT_COLS, 'is_context_region', 'is_inference_region'],
+        ([i, vel[i, ax], acc[i, ax], w[i], w_dir[i], meff[i], lam[i], *q[i],
+          int(ctx_s <= i < ctx_e), int(inf_s <= i < inf_e)] for i in range(n)))
+
+    # --- CSV 2: 100-step context ---
+    _write_csv(
+        os.path.join(csv_dir, f"{base}_100steps.csv"),
+        ['step_local', 'v_local_z', 'a_local_z', 'manipulability', 'dir_manipulability',
+         'eff_mass', 'osim_lam', *JOINT_COLS, 'is_inference_region'],
+        ([k, vel[i, ax], acc[i, ax], w[i], w_dir[i], meff[i], lam[i], *q[i],
+          int(inf_s <= i < inf_e)] for k, i in enumerate(range(ctx_s, ctx_e))))
+
+    # --- CSV 3: ground truth (once per pair) ---
+    gt_path = os.path.join(pair_dir, "ground_truth.csv")
+    if not os.path.exists(gt_path):
+        _write_csv(gt_path, ["Parameter", "Value"], [["M_GT", M_GT], ["MU_GT", MU_GT]])
+        print(f"Created unified Ground Truth file: {gt_path}")
+
+    # --- metadata ---
+    push_angle_rad = action_0 * np.pi
+    metadata = {
+        "RUN_ID": run_id,
+        "TIMESTAMP": timestamp,
+        "OBJ_SURFACE_PAIR": OBJ_SURFACE_PAIR,
+        "GRIPPER_CLOSED": int(gripper_closed),
+        "RANDOM_SEED": RANDOM_SEED,
+        "ACTION_SOURCE": action_source,
+        "ACTION_INDEX": run_id - 1 if action_source == "manual" else "",
+        "ACTION_0": f"{action_0:.6f}",
+        "ACTION_1": f"{action_1:.6f}",
+        "X_DIR": x_dir,
+        "PUSH_ANGLE_RAD": f"{push_angle_rad:.6f}",
+        "PUSH_ANGLE_DEG": f"{np.degrees(push_angle_rad):.4f}",
+        "YAW_OFFSET_RAD": f"{action_1 * 0.5:.6f}",
+        "NUM_ACTION": NUM_ACTION,
+        # what the estimator consumes: minimum over the 60-step window
+        "worst_manipulability": f"{w_min:.6f}",
+        "worst_dir_manipulability": f"{wd_min:.6f}",
+        "worst_manipulability_step": w_min_step,
+        "worst_dir_manipulability_step": wd_min_step,
+        # whole-push minima, reference only
+        "worst_manipulability_full": f"{w_min_full:.6f}",
+        "worst_dir_manipulability_full": f"{wd_min_full:.6f}",
+        "worst_manipulability_full_step": w_min_full_step,
+        "worst_dir_manipulability_full_step": wd_min_full_step,
+        # inertial channels: MAXIMUM is the adverse moment
+        "INERTIA_FRAME": str(INERTIA_FRAME),
+        "max_eff_mass": f"{me_max:.6f}",
+        "max_eff_mass_step": me_max_step,
+        "max_osim_lam": f"{lam_max:.6f}",
+        "max_osim_lam_step": lam_max_step,
+        "max_eff_mass_full": f"{me_max_full:.6f}",
+        "max_osim_lam_full": f"{lam_max_full:.6f}",
+        # joint configuration at the impact step and at the window start
+        **{f"q{j}_at_impact": f"{q[t_peak, j]:.6f}" for j in range(NUM_ARM_JOINTS)},
+        **{f"q{j}_at_inf_start": f"{q[inf_s, j]:.6f}" for j in range(NUM_ARM_JOINTS)},
+        "OBJ_POS_X": OBJ_POS[0],
+        "OBJ_POS_Y": OBJ_POS[1],
+        "OBJ_POS_Z": OBJ_POS[2],
+        "OBJ": OBJ,
+        "OBJ_SIZE": OBJ_SIZE,
+        "PUSH_VELOCITY_DURATION": PUSH_VELOCITY_DURATION,
+        "SET_VELOCITY_DURATION": SET_VELOCITY_DURATION,
+        "V_PUSHSET_SPEED": V_PUSHSET_SPEED,
+        "DT": DT,
+        "SMOOTHING_WINDOW": SMOOTHING_WINDOW,
+        "TOTAL_STEPS": n,
+        "GLOBAL_IMPACT_STEP": t_peak,
+        "CTX_START_ABS": ctx_s,
+        "CTX_END_ABS": ctx_e,
+        "INF_START_ABS": inf_s,
+        "INF_END_ABS": inf_e,
+    }
+    _write_csv(os.path.join(pair_dir, f"{base}_metadata.csv"),
+               ["Parameter", "Value"], metadata.items())
+
+    # --- plot ---
+    plot_verification(
+        os.path.join(vis_dir, f"{base}_verification.png"),
+        run_id, action_0, t_peak, (inf_s, inf_e, ctx_s),
+        vel[:, ax], acc[:, ax], w, w_dir, meff, lam, q,
+        worst=dict(w=(w_min, w_min_step), wd=(wd_min, wd_min_step),
+                   w_full=(w_min_full, w_min_full_step),
+                   wd_full=(wd_min_full, wd_min_full_step),
+                   me=(me_max, me_max_step), lam=(lam_max, lam_max_step)),
+        gripper_closed=gripper_closed)
+
+    print(f"\nCollection Successful (Trial {run_id}, "
+          f"{'gripper closed' if gripper_closed else 'gripper opened'})!")
+    print(f"Saved to: {csv_dir}")
+
+    # Returned (truthy) instead of True, so a caller can use the push without
+    # re-reading the CSVs. "window" holds exactly the 60 inference-window rows
+    # of the columns the real-robot evaluation reads from *_100steps.csv.
+    win_cols = {"v_local_z": vel[:, ax], "a_local_z": acc[:, ax],
+                "manipulability": w, "dir_manipulability": w_dir,
+                "eff_mass": meff, "osim_lam": lam}
+    return {
+        "run_id": run_id, "timestamp": timestamp, "base": base,
+        "pair_dir": pair_dir, "csv_dir": csv_dir, "vis_dir": vis_dir,
+        "gripper_closed": bool(gripper_closed),
+        "action_0": float(action_0), "action_1": float(action_1),
+        "push_angle_deg": float(np.degrees(push_angle_rad)),
+        "t_peak": int(t_peak), "inf_start": int(inf_s), "inf_end": int(inf_e),
+        "m_gt": M_GT, "mu_gt": MU_GT, "obj_surface_pair": OBJ_SURFACE_PAIR,
+        "window": {k: np.asarray(v[inf_s:inf_e], dtype=float)
+                   for k, v in win_cols.items()},
+    }
+
+
+# =============================================================================
+# 7. VERIFICATION PLOT
+# =============================================================================
+def _plot_velocity(ax, steps, win, vel, ctx_s):
+    ax.plot(steps, vel, 'b-', alpha=0.3, label='Full Velocity')
+    ax.plot(steps[win], vel[win], 'b-', linewidth=3, label='60-Step Window')
+    ax.axvline(ctx_s, color='g', linestyle='--', alpha=0.5, label='Context Window Start')
+    ax.set_title("Velocity Output")
+    ax.set_ylabel("Velocity (m/s)")
+
+
+def _plot_acceleration(ax, steps, win, acc, t_peak):
+    ax.plot(steps, acc, 'r-', alpha=0.3, label='Full Acceleration')
+    ax.plot(steps[win], acc[win], 'r-', linewidth=3, label='60-Step Window')
+    ax.axvline(t_peak, color='k', linestyle='--', alpha=0.8, label='Impact Peak')
+    ax.set_title(f"Acceleration: Peak at Step {t_peak}")
+    ax.set_ylabel("Acceleration (m/s^2)")
+
+
+def _mark(ax, step, value, marker, color, label, text_offset=None):
+    ax.plot(step, value, marker=marker, markersize=15, color=color,
+            markeredgecolor='black', markeredgewidth=1.2, zorder=6,
+            linestyle='none', label=label)
+    if text_offset is not None:
+        ax.annotate(f"{value:.5f}\nstep {step}", xy=(step, value),
+                    xytext=text_offset, textcoords='offset points', fontsize=9,
+                    fontweight='bold', color=color,
+                    arrowprops=dict(arrowstyle='->', color=color, lw=1.4),
+                    bbox=dict(boxstyle='round,pad=0.3', fc='white', ec=color, alpha=0.85))
+
+
+def _plot_manipulability(ax, steps, win, w, w_dir, worst):
+    """w and w_dir on twin axes (a 6-D volume and a radius), window minima marked."""
+    (w_min, w_step), (wd_min, wd_step) = worst['w'], worst['wd']
+    (wf, wf_step), (wdf, wdf_step) = worst['w_full'], worst['wd_full']
+
+    ax.plot(steps, w, 'g-', linewidth=1.4, alpha=0.45, label='w (full)')
+    ax.plot(steps[win], w[win], 'g-', linewidth=2.8, label='w (window)')
+    _mark(ax, w_step, w_min, 'v', 'darkgreen',
+          f'worst w (window) = {w_min:.5f}', text_offset=(12, -28))
+    if wf_step != w_step:
+        ax.plot(wf_step, wf, marker='x', markersize=10, color='gray',
+                markeredgewidth=2, linestyle='none', zorder=5,
+                label=f'worst w (full) = {wf:.5f}')
+    ax.set_ylabel("w", color='darkgreen')
+    ax.tick_params(axis='y', labelcolor='darkgreen')
+
+    ax2 = ax.twinx()
+    ax2.plot(steps, w_dir, color='purple', linewidth=1.4, alpha=0.40,
+             label='$w_{dir}$ (full)')
+    ax2.plot(steps[win], w_dir[win], color='purple', linewidth=2.8,
+             label='$w_{dir}$ (window)')
+    _mark(ax2, wd_step, wd_min, '^', 'indigo',
+          f'worst $w_{{dir}}$ (window) = {wd_min:.5f}', text_offset=(12, 22))
+    if wdf_step != wd_step:
+        ax2.plot(wdf_step, wdf, marker='x', markersize=10, color='plum',
+                 markeredgewidth=2, linestyle='none', zorder=5,
+                 label=f'worst $w_{{dir}}$ (full) = {wdf:.5f}')
+    ax2.set_ylabel("$w_{dir}$", color='indigo')
+    ax2.tick_params(axis='y', labelcolor='indigo')
+    ax2.grid(False)
+
+    ax.set_title(f"Manipulability | window worst: w={w_min:.5f} @ {w_step}, "
+                 f"$w_{{dir}}$={wd_min:.5f} @ {wd_step}")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    return h1 + h2, l1 + l2
+
+
+def _plot_inertia(ax, steps, win, meff, lam, worst):
+    """m_eff and Lambda on one log axis (both kg), window maxima marked."""
+    (me_max, me_step), (lam_max, lam_step) = worst['me'], worst['lam']
+    for series, color, dark, name, (vmax, vstep), label_max in (
+            (meff, 'tab:green', 'darkgreen', '$m_{eff}$', (me_max, me_step),
+             f'max $m_{{eff}}$ (window) = {me_max:.4f}'),
+            (lam, 'tab:brown', 'saddlebrown', r'mean $\Lambda_{ii}$', (lam_max, lam_step),
+             f'max $\\Lambda$ (window) = {lam_max:.4f}')):
+        ax.plot(steps, series, color=color, linewidth=1.4, alpha=0.45, label=f'{name} (full)')
+        ax.plot(steps[win], series[win], color=color, linewidth=2.8, label=f'{name} (window)')
+        ax.plot(vstep, vmax, marker='^', markersize=13, color=dark,
+                markeredgecolor='black', linestyle='none', zorder=6, label=label_max)
+    if np.all(meff > 0) and np.all(lam > 0):
+        ax.set_yscale('log')
+    ax.set_title(f"Operational-space inertia ({INERTIA_FRAME}) | window max: "
+                 f"m_eff={me_max:.4f} kg, Lambda={lam_max:.4f} kg")
+    ax.set_ylabel("[kg]")
+
+
+def _plot_joints(ax, steps, win, q, inf_s, t_peak):
+    """Each joint relative to its value at the window start, so the few
+    hundredths of a radian the push moves each joint stay visible."""
+    q_ref = q[inf_s]
+    for j in range(NUM_ARM_JOINTS):
+        line, = ax.plot(steps, q[:, j] - q_ref[j], linewidth=1.2, alpha=0.45)
+        ax.plot(steps[win], q[win, j] - q_ref[j], color=line.get_color(), linewidth=2.4,
+                label=f"q{j} (at window start {q_ref[j]:+.3f} rad)")
+    ax.axvline(t_peak, color='k', linestyle='--', alpha=0.6, label='Impact Peak')
+    span = np.ptp(q[win], axis=0)
+    ax.set_title(f"Joint configuration, relative to window start | largest "
+                 f"in-window change: q{int(np.argmax(span))} ({np.max(span):.4f} rad)")
+    ax.set_ylabel("q - q(window start) [rad]")
+
+
+def plot_verification(path, run_id, action_0, t_peak, bounds, vel, acc,
+                      w, w_dir, meff, lam, q, worst, gripper_closed=True):
+    inf_s, inf_e, ctx_s = bounds
+    steps = np.arange(len(vel))
+    win = slice(inf_s, inf_e)
+
+    fig, axes = plt.subplots(5, 1, figsize=(12, 18))
+    fig.suptitle(f"Push Trial {run_id} ({'gripper closed' if gripper_closed else 'gripper opened'})"
+                 f" | a0={action_0:+.3f} ({np.degrees(action_0 * np.pi):+.1f} deg)"
+                 f" | Impact Peak at Step {t_peak}", fontsize=14, fontweight='bold')
+
+    # Shade the inference window first so it sits first in each legend.
+    for ax in axes[2:]:
+        ax.axvspan(inf_s, inf_e, color='yellow', alpha=0.12, zorder=0,
+                   label='60-step inference window')
+        ax.set_xlabel("Steps")
+    for ax in axes:
+        ax.grid(True, alpha=0.3)
+
+    _plot_velocity(axes[0], steps, win, vel, ctx_s)
+    _plot_acceleration(axes[1], steps, win, acc, t_peak)
+    manip_handles, manip_labels = _plot_manipulability(axes[2], steps, win, w, w_dir, worst)
+    _plot_inertia(axes[3], steps, win, meff, lam, worst)
+    _plot_joints(axes[4], steps, win, q, inf_s, t_peak)
+
+    axes[0].legend()
+    axes[1].legend()
+    axes[2].legend(manip_handles, manip_labels, loc='best', fontsize=7, ncol=2)
+    axes[3].legend(loc='best', fontsize=7, ncol=2)
+    axes[4].legend(loc='best', fontsize=7, ncol=2)
+
+    plt.tight_layout()
+    plt.savefig(path)
+    plt.close(fig)
+
+
+# =============================================================================
+# 8. MAIN LOOP
+# =============================================================================
+def sample_action(rng, trial):
+    """(a0, a1, action_source) for this trial."""
+    if USE_MANUAL_ACTIONS:
+        a0 = float(MANUAL_A0[trial - 1])
+        a1 = (float(MANUAL_A1[trial - 1]) if MANUAL_A1 is not None
+              else rng.uniform(-1.0, 1.0))
+        return a0, a1, "manual"
+    a0 = rng.choice([-1, 1]) * rng.uniform(0.3, 0.7)
+    return a0, rng.uniform(-1.0, 1.0), "random"
+
+
+def run_random_poses(save_dir=DATA_DIR, on_saved=None):
+    """The collection loop. The two arguments are passed through to
+    run_push_trial; called with none, it behaves exactly as before."""
+    logging.basicConfig(level=logging.INFO)
+    rng = np.random.default_rng(RANDOM_SEED)
+    print(f"Action sampling seeded with RANDOM_SEED={RANDOM_SEED}")
+
+    panda = None
+    saved = 0
+    try:
+        print(f"Connecting to {HOSTNAME}...")
+        panda = panda_py.Panda(HOSTNAME)
+        gripper = libfranka.Gripper(HOSTNAME)
+        model = panda.get_model()
+        open_width = gripper_open_width(gripper)
+
+        print("Moving to Neutral (Start) Position...")
+        panda.move_to_start()
+        time.sleep(1.0)
+
+        checks_done = False
+        for trial in range(1, NUM_RANDOM_TRIALS + 1):
+            print(f"\n=== Trial {trial}/{NUM_RANDOM_TRIALS} ===")
+            # a0: 0.5 left lateral, 0.75 left behind diag, 0.25 left ahead diag,
+            #     negative values mirror to the right.
+            a0, a1, action_source = sample_action(rng, trial)
+            x_dir = -1
+            print(f"Sampled action: a0={a0:+.4f} ({np.degrees(a0 * np.pi):+.2f} deg), "
+                  f"a1={a1:+.4f}, x_dir={x_dir}")
+
+            for gripper_closed in GRIPPER_STATES:
+                result = run_push_trial(panda, gripper, model, trial, a0, a1, x_dir,
+                                        action_source, gripper_closed,
+                                        run_checks=not checks_done,
+                                        open_width=open_width,
+                                        save_dir=save_dir, on_saved=on_saved)
+                if result == UNREACHABLE:
+                    # Same poses for both gripper states: if one is unreachable,
+                    # the other is too.
+                    print("Skipping the rest of this trial.")
+                    panda.move_to_start()
+                    break
+                checks_done = True
+                saved += result == SAVED
+
+            
+            if USE_MANUAL_ACTIONS and a0 == -_MAG[-1]:
+                move_to_ik(panda, get_pose_from_actions(a0, 0.0, x_dir), 0.1, "Move to pushset")
+
+                pose = panda.get_pose()
+                dz = 0.15
+                pose[2, 3] += dz            # translation only; rotation block untouched
+                move_to_ik(panda, pose, 0.1, f"Lift +{dz * 100:.0f} cm")
+                
+                print("Angle sign transition detected. Returning to Neutral...")
+                panda.move_to_start()
+                time.sleep(0.5)
+
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+    except Exception:
+        log.exception("Collection aborted")
+    finally:
+        print(f"\n{saved} push(es) saved.")
+        if panda is not None:
+            print("Returning to Neutral...")
+            try:
+                panda.move_to_start()
+            except Exception:
+                log.exception("Could not return to the start pose")
+
+
+if __name__ == "__main__":
+    run_random_poses()
