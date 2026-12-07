@@ -81,8 +81,8 @@ MANUAL_A1 = None
 RANDOM_SEED = 42
 
 # --- Geometry ---
-# OBJ_POS = np.array([0.3, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
-OBJ_POS = np.array([0.4, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
+OBJ_POS = np.array([0.3, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
+# OBJ_POS = np.array([0.4, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
 
 
 # --- Push & data collection ---
