@@ -7,7 +7,7 @@ The drawing code (panels, side table, legend, radial scale, broken rings,
 labels) is copied unchanged from plot_estimator_polar.py. Only the input differs:
 instead of eval_results/.../real_detailed_<tag>.csv this reads
 
-    data_estimate/estimates/<OBJ_SURFACE_PAIR>/estimates_<session>.csv
+    data_estimate[_contact]/estimates/gripper_<GRIPPER>/<OBJ_SURFACE_PAIR>/estimates_<session>.csv
 
 (one row per push and variant), and an "estimator" is one variant with one
 gripper state, because collect_estimate.py pushes every angle with the gripper
@@ -32,6 +32,7 @@ USAGE  (from ~/panda-py)
     SESSIONS=latest python -m active_proppush.plot_estimate_polar    # newest session per pair
     SESSIONS="20261207-145950" python -m active_proppush.plot_estimate_polar
     VARIANTS="vel_only vel_eff_seq" GRIPPER=closed python -m active_proppush.plot_estimate_polar
+    GRIPPER=opened python -m active_proppush.plot_estimate_polar    # estimates/gripper_opened/
     collect_estimate.py calls make_polar() itself at the end of every session.
 
 Other knobs, as in plot_estimator_polar.py: DOMAINS, SINGLES, LABELS,
@@ -49,14 +50,22 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
 from .consts import REAL_M_RANGE, REAL_MU_RANGE, GRIPPER_MODE
+try:
+    from .consts import START_MODE
+except ImportError:
+    START_MODE = "approach"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # =============================================================================
 # WHERE THE DATA IS
 # =============================================================================
-ESTIMATE_ROOT = os.path.join(os.path.expanduser(
-    os.environ.get("ESTIMATE_DATA_DIR", os.path.join(HERE, "data_estimate"))),
+# per start mode, as collect_estimate.py writes them (data_estimate[_contact]/)
+# and per gripper mode: <ESTIMATE_DATA_DIR>/estimates/gripper_<GRIPPER>/<pair>/
+# (GRIPPER below, default consts.GRIPPER_MODE). ESTIMATE_ROOT=... points anywhere else.
+ESTIMATES_BASE = os.path.join(os.path.expanduser(os.environ.get(
+    "ESTIMATE_DATA_DIR",
+    os.path.join(HERE, "data_estimate" + ("" if START_MODE == "approach" else "_" + START_MODE)))),
     "estimates")
 
 # =============================================================================
@@ -67,6 +76,10 @@ SESSIONS = os.environ.get("SESSIONS", "all")
 VARIANTS = os.environ.get("VARIANTS", "")          # "" = every variant present
 # both | closed | opened. Default: consts.GRIPPER_MODE; the env var overrides.
 GRIPPER = os.environ.get("GRIPPER", GRIPPER_MODE)
+if GRIPPER not in ("both", "closed", "opened"):
+    raise SystemExit(f"GRIPPER must be both|closed|opened, got {GRIPPER!r}")
+ESTIMATE_ROOT = os.path.expanduser(os.environ.get(
+    "ESTIMATE_ROOT", os.path.join(ESTIMATES_BASE, "gripper_" + GRIPPER)))
 DOMAINS = os.environ.get("DOMAINS", "")
 SINGLES = os.environ.get("SINGLES", "on")
 LABELS = os.environ.get("LABELS", "auto")
@@ -79,12 +92,38 @@ STYLE = os.environ.get("STYLE", "light")
 DPI = int(os.environ.get("DPI", 150))
 REPORT = os.environ.get("REPORT", "on")
 
-A0_MAGNITUDES = (0.30, 0.40, 0.50, 0.60, 0.70)
-PUSH_ANGLES_DEG = tuple(sorted(round(s * m * 180.0, 6)
-                               for m in A0_MAGNITUDES for s in (-1, 1)))
-# Adjacent targets are 18 deg apart, so this must stay below 9 or a push lands
-# in a neighbouring bin by a tiebreak.
+# The push-angle grid. "auto" (default) = the angles actually in the loaded CSVs,
+# so any _MAG list in collect_multi_angle_data.py works (e.g. 0.30 0.35 0.40 0.45
+# -> +/-54, 63, 72, 81 deg). Pushes within ANGLE_MERGE_DEG of each other count as
+# one angle. Or a fixed list: A0_MAGNITUDES="0.30 0.40 0.50 0.60 0.70".
+A0_MAGNITUDES = os.environ.get("A0_MAGNITUDES", "auto")
+ANGLE_MERGE_DEG = float(os.environ.get("ANGLE_MERGE_DEG", 2.0))
+PUSH_ANGLES_DEG = ()          # set by set_angle_grid() when the CSVs are loaded
 ANGLE_TOL_DEG = 8.0
+
+
+def set_angle_grid(angles_deg):
+    """PUSH_ANGLES_DEG from A0_MAGNITUDES or from the data, and ANGLE_TOL_DEG
+    below half the closest spacing, so no push lands in a neighbouring bin."""
+    global PUSH_ANGLES_DEG, ANGLE_TOL_DEG
+    if str(A0_MAGNITUDES).strip().lower() != "auto":
+        mags = [float(m) for m in str(A0_MAGNITUDES).replace(",", " ").split()]
+        grid = sorted(round(sg * m * 180.0, 6) for m in mags for sg in (-1, 1))
+    else:
+        a = np.sort(wrap180(np.asarray(angles_deg, float)))
+        groups, cur = [], [a[0]] if len(a) else []
+        for x in a[1:]:
+            if x - cur[-1] <= ANGLE_MERGE_DEG:
+                cur.append(x)
+            else:
+                groups.append(cur); cur = [x]
+        if cur:
+            groups.append(cur)
+        grid = [round(float(np.mean(g)), 1) for g in groups]
+    PUSH_ANGLES_DEG = tuple(grid)
+    gaps = np.diff(grid)
+    ANGLE_TOL_DEG = min(8.0, 0.49 * float(gaps.min())) if len(gaps) else 8.0
+    return PUSH_ANGLES_DEG
 
 # =============================================================================
 # PALETTE -- two series, so a categorical pair: slots 1 and 2 of the validated
@@ -126,6 +165,9 @@ METHOD_LABEL = {
     "eff_manip": r"PhyPush ($m_{eff}$ + $w$)",
     "eff_dirmanip": r"PhyPush ($m_{eff}$ + $w_{dir}$)",
 }
+# ProPPush Diffusion estimators are '<variant>_diffusion' in the estimates CSV
+METHOD_LABEL.update({k + "_diffusion": v.replace("PhyPush", "ProPPush")
+                     for k, v in list(METHOD_LABEL.items())})
 FILTER_LABEL = {"none": "unsmoothed"}
 
 
@@ -159,7 +201,8 @@ def split_tag(tag):
 def title_for(tag):
     v, g = split_tag(tag)
     label = METHOD_LABEL.get(v, v.replace("_", " "))
-    return label + (f"  --  gripper {g}" if g else "") + "  --  online (collect_estimate.py)"
+    return (label + (f"  --  gripper {g}" if g else "")
+            + f"  --  {START_MODE} start  --  online (collect_estimate.py)")
 
 
 def display_domain(d):
@@ -261,7 +304,7 @@ def nice_ticks(lim, want=3):
 
 
 def arcs(angles):
-    """Contiguous runs of the push grid, so the two 108-degree gaps stay open."""
+    """Contiguous runs of the push grid, so the gaps around 0 and 180 deg stay open."""
     xs = sorted(angles)
     if len(xs) < 2:
         return [xs]
@@ -307,7 +350,7 @@ def side_table(dom, gts, d, n):
             num = sum(r["nrmse"] ** 2 * r["n"] for r in rs)
             den = sum(r["n"] for r in rs)
             tot.append(f"{sym} {np.sqrt(num / den):.1f}%")
-    out += ["", "all 10 angles   " + "   ".join(tot)]
+    out += ["", f"all {len(d)} angles   " + "   ".join(tot)]
     return "\n".join(out)
 
 
@@ -339,7 +382,7 @@ def draw_panel(ax, d, t, lim, labels):
     ax.set_theta_zero_location("S")
     ax.set_theta_direction(1)
     ax.set_thetagrids([a % 360 for a in PUSH_ANGLES_DEG],
-                      labels=([""] * 10 if labels else
+                      labels=([""] * len(PUSH_ANGLES_DEG) if labels else
                               [f"{a:+.0f}" for a in PUSH_ANGLES_DEG]))
     ax.tick_params(axis="x", labelsize=5.5, colors=t["muted"], pad=-2)
     ax.set_rlim(0, lim)
@@ -496,6 +539,8 @@ def load_estimates(root=ESTIMATE_ROOT, sessions=SESSIONS):
         df = df[df["gripper_closed"] == int(GRIPPER == "closed")]
     df["tag"] = (df["variant"].astype(str) + "_gripper_"
                  + np.where(df["gripper_closed"].astype(int) == 1, "closed", "opened"))
+    if len(df):
+        set_angle_grid(df["push_angle_deg"].values)
     return df, files
 
 

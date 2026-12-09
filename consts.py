@@ -41,7 +41,7 @@ OBJ = "cube"
 M_GT = 0.387
 # M_GT = 0.0
 # rubber, woodsmooth, woodrough
-SURFACE = "woodrough"
+SURFACE = "woodsmooth"
 
 USE_MANUAL_ACTIONS = True
 CLOSE_GRIPPER_EVAL = True
@@ -98,19 +98,65 @@ OBJ_POS = np.array([0.3, 0.0, FIXED_Z])
 # =============================================================================
 # ONLINE ESTIMATION  (estimators.py, collect_estimate.py, plot_estimate_polar.py)
 # =============================================================================
-# PhyPush Transformer variants to load. Any subset of:
+# Variants to load (each as PhyPush and / or ProPPush, ESTIMATOR_BACKENDS below). Any subset of:
 #   vel_only, vel_manip_cond, vel_dirmanip_cond, vel_manip_seq,
 #   vel_dirmanip_seq, vel_osim_seq, vel_eff_seq
-# (The PHYPUSH_VARIANTS environment variable, if set, overrides this list.)
-PHYPUSH_VARIANTS = [
-    # "vel_only",
-    "vel_manip_cond",
-    "vel_dirmanip_cond",
-    "vel_manip_seq",
-    "vel_dirmanip_seq",
+# (The ESTIMATOR_VARIANTS environment variable, if set, overrides this list.)
+ESTIMATOR_VARIANTS = [
+    "vel_only",
+    # "vel_manip_cond",
+    # "vel_dirmanip_cond",
+    # "vel_manip_seq",
+    # "vel_dirmanip_seq",
     # "vel_osim_seq",
     # "vel_eff_seq",
 ]
+
+# =============================================================================
+# START MODE  (collect_multi_angle_data.py, collect_estimate.py, estimators.py)
+# =============================================================================
+#   "approach"  the hand starts 12 cm off the object and hits it (the original
+#               pushes; window = 3 steps before the impact peak + 57 after)
+#   "contact"   the closed gripper starts touching the object at rest: after the set
+#               phase the robot stays where it is and waits while you place the object
+#               against the gripper by hand (press Enter, or CONTACT_WAIT seconds), then
+#               pushes from rest; window = the first 60 steps of the push
+#               (+ CONTACT_WINDOW_OFFSET). Matches the simulated contact-start data
+#               (collect.py --start-mode contact).
+# The data, the online estimates and the model checkpoints are kept apart per mode.
+START_MODE = "contact"
+
+CONTACT_WAIT = 2.0           # "enter": wait for Enter; a number: wait that many seconds
+CONTACT_SETTLE = 1.0             # s, still time after Enter (hand away from the object)
+CONTACT_PUSH_DURATION = 1.0      # s, push length (100-step context + margin; sim: 1.0 s)
+# The real logger stores the state read BEFORE each 10 ms command, the simulator the
+# state AFTER it, so real step k+1 is sim step k. Offset 1 makes the real window start
+# at the same moment as the simulated one (sim window_offset 0).
+CONTACT_WINDOW_OFFSET = 1
+# After the push the hand backs off along the push line, away from the object, so it
+# does not stay pressed on it. CONTACT_RETREAT = 0 switches this off.
+CONTACT_RETREAT = 0.05           # m, back-off distance
+CONTACT_RETREAT_SPEED = 0.05     # m/s
+CONTACT_RETREAT_DELAY = 0.0      # s, wait after the push before backing off
+
+# =============================================================================
+# TRAINED MODELS  (estimators.py)
+# =============================================================================
+# The training repo on this computer, and the checkpoint set of each start mode
+# (results/checkpoints/<tag>/ for PhyPush, results/diffusion/<tag>/ for ProPPush).
+PHYPUSH_REPO = os.path.expanduser(os.environ.get("PHYPUSH_REPO", "~/phypush_mujoco"))
+MODEL_TAG = {
+    "approach": "data_cube_closed_gripper_multi_angle_mjx__noisy",
+    "contact": "data_cube_closed_gripper_multi_angle_mjx_imp10_pads_contact__noisy",
+}
+# Which estimators run for the variants in ESTIMATOR_VARIANTS:
+#   "both"      PhyPush '<variant>' AND ProPPush '<variant>_diffusion', as pairs (default)
+#   "phypush"   PhyPush Transformer only
+#   "proppush"  ProPPush Diffusion only (its frozen Transformer still runs inside it)
+# The ESTIMATOR_BACKENDS environment variable, if set, overrides this.
+ESTIMATOR_BACKENDS = "both"
+PROPPUSH_CKPT = "last"           # last | best  (evaluate_diffusion.py uses last)
+PROPPUSH_N_Z = 100               # samples per push
 
 # Gripper state(s) pushed at every angle: "closed", "opened" or "both".
 # Read by collect_multi_angle_data.py and collect_estimate.py (which pushes),

@@ -1,9 +1,0 @@
-tag,domain,push_angle_deg,mass_n,mass_gt,mass_est,mass_err,mass_nrmse_pct,fric_n,fric_gt,fric_est,fric_err,fric_nrmse_pct
-vel_dirmanip_cond_gripper_closed,cube0.387-woodsmooth_0.3421,-54.0,5,0.387,0.298731,-0.088269,7.202,5,0.3421,0.248138,-0.093962,42.46
-vel_dirmanip_cond_gripper_closed,cube0.387-woodsmooth_0.3421,54.0,5,0.387,0.458921,0.071921,8.436,5,0.3421,0.164991,-0.177109,64.393
-vel_dirmanip_seq_gripper_closed,cube0.387-woodsmooth_0.3421,-54.0,5,0.387,0.274074,-0.112926,7.408,5,0.3421,0.307368,-0.034732,42.096
-vel_dirmanip_seq_gripper_closed,cube0.387-woodsmooth_0.3421,54.0,5,0.387,0.413049,0.026049,5.612,5,0.3421,0.186332,-0.155768,57.152
-vel_manip_cond_gripper_closed,cube0.387-woodsmooth_0.3421,-54.0,5,0.387,0.262653,-0.124347,8.536,5,0.3421,0.299441,-0.042659,41.529
-vel_manip_cond_gripper_closed,cube0.387-woodsmooth_0.3421,54.0,5,0.387,0.391091,0.004091,6.207,5,0.3421,0.205793,-0.136307,53.302
-vel_manip_seq_gripper_closed,cube0.387-woodsmooth_0.3421,-54.0,5,0.387,0.303037,-0.083963,6.144,5,0.3421,0.310569,-0.031531,43.47
-vel_manip_seq_gripper_closed,cube0.387-woodsmooth_0.3421,54.0,5,0.387,0.389669,0.002669,4.979,5,0.3421,0.19491,-0.14719,57.038

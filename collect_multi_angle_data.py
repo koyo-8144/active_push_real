@@ -1,6 +1,18 @@
 """
 Real-Franka push data collection, multi-angle, gripper closed and opened.
 
+START MODE (consts.START_MODE)
+    approach  as before: push from the pushset, 12 cm off the object, through the
+              impact; the window is anchored at the impact peak.
+    contact   after the set phase the robot stays where it is; you place the object
+              against the closed gripper by hand and press Enter (or it waits
+              CONTACT_WAIT s), then after CONTACT_SETTLE it pushes from rest for
+              CONTACT_PUSH_DURATION, then (after CONTACT_RETREAT_DELAY) backs off
+              CONTACT_RETREAT along the push line at CONTACT_RETREAT_SPEED. The
+              window is the first 60 steps of the push from CONTACT_WINDOW_OFFSET. Data go to <rand|manual>_multi_angle_contact/
+              and the metadata carry START_MODE=contact, so the evaluation scripts
+              keep the two modes apart.
+
 For every trial (one push angle) the same push is executed twice, first with the
 gripper closed and then with it opened, and each is saved under
     data/<rand|manual>_multi_angle/<gripper_closed|gripper_opened>/<OBJ_SURFACE_PAIR>/
@@ -27,6 +39,12 @@ from panda_py import libfranka, controllers
 from .consts import HOSTNAME, USER_NAME, PASSWORD, NUM_ACTION
 from .consts import (FIXED_Z, OBJ_SIZE, OBJ_SURFACE_PAIR, M_GT, MU_GT,
                                OBJ, USE_MANUAL_ACTIONS, GRIPPER_MODE)
+from .consts import (START_MODE, CONTACT_WAIT, CONTACT_SETTLE,
+                     CONTACT_PUSH_DURATION, CONTACT_WINDOW_OFFSET)
+try:
+    from .consts import CONTACT_RETREAT, CONTACT_RETREAT_SPEED, CONTACT_RETREAT_DELAY
+except ImportError:
+    CONTACT_RETREAT, CONTACT_RETREAT_SPEED, CONTACT_RETREAT_DELAY = 0.0, 0.05, 0.0
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +54,11 @@ log = logging.getLogger(__name__)
 username = USER_NAME
 password = PASSWORD
 
-NUM_RANDOM_TRIALS = 10
+# Trials per session. None = adapt: len(MANUAL_A0) with USE_MANUAL_ACTIONS (one
+# trial per listed angle), else NUM_RANDOM_TRIALS_DEFAULT. A number fixes it (with
+# manual actions it may not exceed len(MANUAL_A0)).
+NUM_RANDOM_TRIALS = None
+NUM_RANDOM_TRIALS_DEFAULT = 10
 
 # Output root: always <this script's folder>/data, whatever folder the script is
 # launched from (e.g. `python -m active_proppush.collect_multi_angle_data` from ~/panda-py).
@@ -62,19 +84,23 @@ GRIPPER_OPEN_WIDTH = None
 #          objects exact: the eval scripts group by PUSH_ANGLE_DEG, and with random
 #          sampling two folders only share angles because they share a seed.
 #
-# push angle [deg] = a0 * 180. The default list is 5 magnitudes x 2 signs, evenly
-# spaced over the same band the random sampler draws from:
-#     0.30 -> 54 deg      0.40 -> 72 deg      0.50 -> 90 deg (lateral)
-#     0.60 -> 108 deg     0.70 -> 126 deg
+# push angle [deg] = a0 * 180, e.g.
+#     0.30 -> 54 deg      0.35 -> 63 deg      0.40 -> 72 deg      0.45 -> 81 deg
+#     0.50 -> 90 deg (lateral)    0.60 -> 108 deg     0.70 -> 126 deg
+# With NUM_RANDOM_TRIALS = None the session runs one trial per MANUAL_A0 entry,
+# so changing _MAG is all it takes to change the angle set.
 # =============================================================================
 _MAG = [0.30, 0.40, 0.50, 0.60, 0.70]
-# _MAG = [0.30, 0.30, 0.30, 0.30, 0.30]
-# _MAG = [0.60, 0.60, 0.60, 0.60, 0.60]
-MANUAL_A0 = [-m for m in _MAG] + _MAG          # 10 values, negative side first
+# _MAG = [0.30, 0.325, 0.35, 0.375, 0.40, 0.425, 0.45, 0.475, 0.50]
+# _MAG = [0.30, 0.35, 0.40, 0.45]
+MANUAL_A0 = [-m for m in _MAG] + _MAG          # 2*len(_MAG) values, negative side first
 
 # a1 is only applied when NUM_ACTION == 2 (it sets the yaw offset in Phase 2); with
 # NUM_ACTION == 1 it is recorded but unused. None keeps it random.
 MANUAL_A1 = None
+
+if NUM_RANDOM_TRIALS is None:
+    NUM_RANDOM_TRIALS = len(MANUAL_A0) if USE_MANUAL_ACTIONS else NUM_RANDOM_TRIALS_DEFAULT
 
 # Seed for the random action sampling (a0 / a1). Fixing this makes the whole
 # sequence of trials in a session reproducible.
@@ -93,7 +119,9 @@ SET_VELOCITY_DURATION = 1.5  # s
 V_PUSHSET_SPEED = 0.1        # m/s
 SETTLE_TIME = 3.0            # s, pause after the set phase
 
-PUSH_VELOCITY_DURATION = 3.0  # s
+if START_MODE not in ("approach", "contact"):
+    raise ValueError(f"consts.START_MODE must be 'approach' or 'contact', got {START_MODE!r}")
+PUSH_VELOCITY_DURATION = 3.0 if START_MODE == "approach" else CONTACT_PUSH_DURATION  # s
 DT = 0.01
 SMOOTHING_WINDOW = 1
 
@@ -134,13 +162,32 @@ IMPACT_SKIP = 100                           # steps ignored at each end of the p
 ACC_SEARCH_RADIUS = 20
 
 
+# A lost robot connection: reconnect and repeat the trial this many times before
+# giving up, after waiting CONNECTION_WAIT s.
+CONNECTION_RETRIES = 1
+CONNECTION_WAIT = 2.0
+
+
+def _is_connection_error(exc):
+    t = str(exc).lower()
+    return "libfranka" in t and any(k in t for k in ("udp", "timeout", "network",
+                                                      "connection", "tcp"))
+
+
 def _validate_config():
+    if START_MODE == "contact" and NUM_ACTION == 2:
+        raise ValueError("START_MODE='contact' pushes from where the set phase left the "
+                         "hand; the Phase-2 yaw offset (NUM_ACTION == 2) is not supported.")
+    if START_MODE == "contact" and GRIPPER_MODE != "closed":
+        print("[WARNING] START_MODE='contact' with an opened gripper: the simulated "
+              "contact data were collected with the gripper closed only.")
     if not USE_MANUAL_ACTIONS:
         return
     if NUM_RANDOM_TRIALS > len(MANUAL_A0):
         raise ValueError(
             f"NUM_RANDOM_TRIALS={NUM_RANDOM_TRIALS} exceeds len(MANUAL_A0)="
-            f"{len(MANUAL_A0)}. Add entries or lower the trial count.")
+            f"{len(MANUAL_A0)}. Add entries, lower the trial count, or set "
+            f"NUM_RANDOM_TRIALS = None to run one trial per MANUAL_A0 entry.")
     if MANUAL_A1 is not None and len(MANUAL_A1) != len(MANUAL_A0):
         raise ValueError("MANUAL_A1 must be the same length as MANUAL_A0.")
     bad = [a for a in MANUAL_A0 if not (0.25 <= abs(a) <= 0.75)]
@@ -151,6 +198,11 @@ def _validate_config():
 
 
 def _print_action_plan():
+    print(f"Start mode: {START_MODE}"
+          + (f"  (object placed against the gripper by hand after the set phase, "
+             f"push {PUSH_VELOCITY_DURATION:g} s, window from step {CONTACT_WINDOW_OFFSET}, "
+             f"then back off {CONTACT_RETREAT * 1e3:.0f} mm)"
+             if START_MODE == "contact" else ""))
     print(f"Gripper state(s) per angle: {GRIPPER_MODE} "
           f"({', '.join('closed' if g else 'opened' for g in GRIPPER_STATES)})")
     if USE_MANUAL_ACTIONS:
@@ -381,6 +433,28 @@ def run_velocity_phase(panda, model, twist_world, duration, on_step=None):
 
 
 # =============================================================================
+# 4b. CONTACT START: the object is placed against the gripper by hand
+# =============================================================================
+def wait_for_contact(trial, gripper_closed):
+    """After the set phase the hand stays where it is. Wait while the object is set
+    against the gripper by hand, then CONTACT_SETTLE s more. Returns the metadata."""
+    tag = "closed" if gripper_closed else "opened"
+    if str(CONTACT_WAIT).strip().lower() == "enter":
+        input(f"\n>>> Trial {trial} ({tag}): place the object against the gripper, "
+              f"take your hand away, then press Enter to push ...")
+        waited = "enter"
+    else:
+        sec = float(CONTACT_WAIT)
+        print(f"\n>>> Trial {trial} ({tag}): place the object against the gripper; "
+              f"pushing in {sec:g} s ...")
+        time.sleep(sec)
+        waited = f"{sec:g}s"
+    time.sleep(CONTACT_SETTLE)
+    return {"CONTACT_SETUP": "manual", "CONTACT_WAIT": waited,
+            "CONTACT_SETTLE_S": CONTACT_SETTLE, "CONTACT_RETREAT_M": CONTACT_RETREAT}
+
+
+# =============================================================================
 # 5. PUSH RECORDING
 # =============================================================================
 @dataclass
@@ -495,8 +569,13 @@ def run_push_trial(panda, gripper, model, trial, a0, a1, x_dir, action_source,
                        SET_VELOCITY_DURATION)
     time.sleep(SETTLE_TIME)
 
+    touch = None
+    if START_MODE == "contact":
+        # Push from rest from where the set phase left the hand (no move back);
+        # the object is placed against the gripper by hand meanwhile.
+        touch = wait_for_contact(trial, gripper_closed)
     # Back to the pushset (and the yaw offset, if used).
-    if not move_to_pushset(panda, a0, a1, x_dir):
+    elif not move_to_pushset(panda, a0, a1, x_dir):
         return UNREACHABLE
 
     # Phase 3: the recorded push, along the pushset frame captured once here.
@@ -512,10 +591,19 @@ def run_push_trial(panda, gripper, model, trial, a0, a1, x_dir, action_source,
     if worst_tick > DT:
         print(f"  [WARNING] slowest control tick took {1e3 * worst_tick:.1f} ms "
               f"(> {1e3 * DT:.0f} ms period)")
+    if START_MODE == "contact" and CONTACT_RETREAT > 0:
+        # Off the object right away, so the hand does not stay pressed on it.
+        if CONTACT_RETREAT_DELAY > 0:
+            time.sleep(CONTACT_RETREAT_DELAY)
+        print(f"Backing off {CONTACT_RETREAT * 1e3:.0f} mm at "
+              f"{CONTACT_RETREAT_SPEED * 1e3:.0f} mm/s ...")
+        run_velocity_phase(panda, model, local_twist_command(R_pushset, -CONTACT_RETREAT_SPEED),
+                           CONTACT_RETREAT / CONTACT_RETREAT_SPEED)
 
     result = process_and_save_data(logger.rec, run_id=trial, action_0=a0, action_1=a1,
                                    x_dir=x_dir, action_source=action_source,
-                                   save_dir=save_dir, gripper_closed=gripper_closed)
+                                   save_dir=save_dir, gripper_closed=gripper_closed,
+                                   touch=touch)
     if result and on_saved is not None:
         try:
             on_saved(result)
@@ -574,7 +662,7 @@ def _write_csv(path, header, rows):
 
 def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
                           action_source="random", save_dir=DATA_DIR,
-                          gripper_closed=True):
+                          gripper_closed=True, touch=None):
     """Find the impact, cut the windows, and save CSVs, metadata and a plot.
 
     Worst manipulability is the MINIMUM over the 60-step inference window (what
@@ -597,8 +685,14 @@ def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
         print(f"Not enough data (Total Steps: {n}). Need at least {CTX_LEN}.")
         return False
 
-    t_peak = find_impact_peak(vel[:, PUSH_AXIS_IDX], acc[:, PUSH_AXIS_IDX])
-    print(f"--- Final Anchored Impact Peak at Step {t_peak} ---")
+    if START_MODE == "contact":
+        # No impact: the window starts CONTACT_WINDOW_OFFSET steps into the push.
+        # window_bounds puts the window start at t_peak + T_BEFORE.
+        t_peak = CONTACT_WINDOW_OFFSET - T_BEFORE
+        print(f"--- Contact start: window from push step {CONTACT_WINDOW_OFFSET} ---")
+    else:
+        t_peak = find_impact_peak(vel[:, PUSH_AXIS_IDX], acc[:, PUSH_AXIS_IDX])
+        print(f"--- Final Anchored Impact Peak at Step {t_peak} ---")
     inf_s, inf_e, ctx_s, ctx_e = window_bounds(t_peak, n)
 
     # --- worst values ---
@@ -632,6 +726,8 @@ def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
     # --- directories ---
     condition_folder = {"random": "rand_multi_angle",
                         "manual": "manual_multi_angle"}[action_source]
+    if START_MODE == "contact":
+        condition_folder += "_contact"
     gripper_folder = "gripper_closed" if gripper_closed else "gripper_opened"
     pair_dir = os.path.join(save_dir, condition_folder, gripper_folder, OBJ_SURFACE_PAIR)
     vis_dir = os.path.join(pair_dir, "vis")
@@ -682,6 +778,10 @@ def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
         "PUSH_ANGLE_DEG": f"{np.degrees(push_angle_rad):.4f}",
         "YAW_OFFSET_RAD": f"{action_1 * 0.5:.6f}",
         "NUM_ACTION": NUM_ACTION,
+        "START_MODE": START_MODE,
+        "WINDOW_ANCHOR": "impact" if START_MODE == "approach" else "start",
+        "WINDOW_OFFSET": CONTACT_WINDOW_OFFSET if START_MODE == "contact" else "",
+        **(touch or {}),
         # what the estimator consumes: minimum over the 60-step window
         "worst_manipulability": f"{w_min:.6f}",
         "worst_dir_manipulability": f"{wd_min:.6f}",
@@ -747,7 +847,7 @@ def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
     return {
         "run_id": run_id, "timestamp": timestamp, "base": base,
         "pair_dir": pair_dir, "csv_dir": csv_dir, "vis_dir": vis_dir,
-        "gripper_closed": bool(gripper_closed),
+        "gripper_closed": bool(gripper_closed), "start_mode": START_MODE,
         "action_0": float(action_0), "action_1": float(action_1),
         "push_angle_deg": float(np.degrees(push_angle_rad)),
         "t_peak": int(t_peak), "inf_start": int(inf_s), "inf_end": int(inf_e),
@@ -867,9 +967,11 @@ def plot_verification(path, run_id, action_0, t_peak, bounds, vel, acc,
     win = slice(inf_s, inf_e)
 
     fig, axes = plt.subplots(5, 1, figsize=(12, 18))
-    fig.suptitle(f"Push Trial {run_id} ({'gripper closed' if gripper_closed else 'gripper opened'})"
+    fig.suptitle(f"Push Trial {run_id} ({'gripper closed' if gripper_closed else 'gripper opened'}"
+                 f", {START_MODE} start)"
                  f" | a0={action_0:+.3f} ({np.degrees(action_0 * np.pi):+.1f} deg)"
-                 f" | Impact Peak at Step {t_peak}", fontsize=14, fontweight='bold')
+                 + (f" | Impact Peak at Step {t_peak}" if START_MODE == "approach"
+                    else f" | window from push step {inf_s}"), fontsize=14, fontweight='bold')
 
     # Shade the inference window first so it sits first in each legend.
     for ax in axes[2:]:
@@ -918,7 +1020,31 @@ def run_random_poses(save_dir=DATA_DIR, on_saved=None):
     print(f"Action sampling seeded with RANDOM_SEED={RANDOM_SEED}")
 
     panda = None
+    model = None
     saved = 0
+
+    def reconnect(exc, what):
+        """Drop the broken connection and open a new one (panda, model)."""
+        nonlocal panda, model
+        print(f"\n[connection] {exc}\n[connection] reconnecting to {HOSTNAME} "
+              f"({what}) ...")
+        panda = None          # drop the old connection first
+        time.sleep(CONNECTION_WAIT)
+        panda = panda_py.Panda(HOSTNAME)
+        model = panda.get_model()
+        print("[connection] reconnected.")
+
+    def robust(fn, what):
+        """fn(panda) for a plain motion, reconnecting and repeating it on a lost
+        connection (CONNECTION_RETRIES times)."""
+        for attempt in range(1, CONNECTION_RETRIES + 2):
+            try:
+                return fn(panda)
+            except RuntimeError as exc:
+                if attempt > CONNECTION_RETRIES or not _is_connection_error(exc):
+                    raise
+                reconnect(exc, f"repeating: {what}")
+
     try:
         print(f"Connecting to {HOSTNAME}...")
         panda = panda_py.Panda(HOSTNAME)
@@ -941,31 +1067,52 @@ def run_random_poses(save_dir=DATA_DIR, on_saved=None):
                   f"a1={a1:+.4f}, x_dir={x_dir}")
 
             for gripper_closed in GRIPPER_STATES:
-                result = run_push_trial(panda, gripper, model, trial, a0, a1, x_dir,
-                                        action_source, gripper_closed,
-                                        run_checks=not checks_done,
-                                        open_width=open_width,
-                                        save_dir=save_dir, on_saved=on_saved)
+                for attempt in range(1, CONNECTION_RETRIES + 2):
+                    try:
+                        result = run_push_trial(panda, gripper, model, trial, a0, a1, x_dir,
+                                                action_source, gripper_closed,
+                                                run_checks=not checks_done,
+                                                open_width=open_width,
+                                                save_dir=save_dir, on_saved=on_saved)
+                        break
+                    except RuntimeError as exc:
+                        # A lost connection ("libfranka: UDP receive: Timeout" and
+                        # the like) costs this one trial, not the session: reconnect
+                        # and run the trial again from Phase 1.
+                        if attempt > CONNECTION_RETRIES or not _is_connection_error(exc):
+                            raise
+                        reconnect(exc, f"repeating trial {trial}, attempt {attempt + 1}")
+                        if START_MODE == "contact":
+                            print("[connection] re-place the object if it was moved.")
                 if result == UNREACHABLE:
                     # Same poses for both gripper states: if one is unreachable,
                     # the other is too.
                     print("Skipping the rest of this trial.")
-                    panda.move_to_start()
+                    robust(lambda p: p.move_to_start(), "move to start")
                     break
                 checks_done = True
                 saved += result == SAVED
 
             
             if USE_MANUAL_ACTIONS and a0 == -_MAG[-1]:
-                move_to_ik(panda, get_pose_from_actions(a0, 0.0, x_dir), 0.1, "Move to pushset")
-
-                pose = panda.get_pose()
+                # Lift over the object before swinging to the other side. If the
+                # connection drops on the way, the repeat lifts straight up from
+                # wherever the hand stopped and then goes to neutral, so it never
+                # goes back down next to the object.
                 dz = 0.15
-                pose[2, 3] += dz            # translation only; rotation block untouched
-                move_to_ik(panda, pose, 0.1, f"Lift +{dz * 100:.0f} cm")
-                
-                print("Angle sign transition detected. Returning to Neutral...")
-                panda.move_to_start()
+                state = {"first": True}
+
+                def lift_and_return(p):
+                    if state.pop("first", False):
+                        move_to_ik(p, get_pose_from_actions(a0, 0.0, x_dir), 0.1,
+                                   "Move to pushset")
+                    pose = p.get_pose()
+                    if pose[2, 3] < FIXED_Z + dz - 0.01:
+                        pose[2, 3] = FIXED_Z + dz   # translation only; rotation untouched
+                        move_to_ik(p, pose, 0.1, f"Lift to +{dz * 100:.0f} cm")
+                    print("Angle sign transition detected. Returning to Neutral...")
+                    p.move_to_start()
+                robust(lift_and_return, "lift and return to neutral")
                 time.sleep(0.5)
 
     except KeyboardInterrupt:
@@ -977,7 +1124,7 @@ def run_random_poses(save_dir=DATA_DIR, on_saved=None):
         if panda is not None:
             print("Returning to Neutral...")
             try:
-                panda.move_to_start()
+                robust(lambda p: p.move_to_start(), "return to neutral")
             except Exception:
                 log.exception("Could not return to the start pose")
 

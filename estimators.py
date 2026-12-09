@@ -12,6 +12,13 @@ channel exactly as that repo's evaluate_real.py does:
     arm_meff_w       <- eff_mass             /   own stats.npz (training split)
     *_cond variants  <- the window MINIMUM of that channel, then standardized
 
+START MODE. The checkpoint set follows consts.START_MODE (consts.MODEL_TAG):
+approach -> the approach runs, contact -> the contact-start runs. A run whose
+config.json says another start mode is refused, so an approach model is never fed
+a contact window or the reverse. Every chosen variant is loaded as PhyPush
+('<variant>') and / or ProPPush Diffusion on that same variant ('<variant>_diffusion',
+diffusion_estimators.py): consts.ESTIMATOR_BACKENDS = both (default) | phypush | proppush.
+
 The default runs are the NOISE-TRAINED set (checkpoints/<csv>__noisy/). Noise
 was injected into the simulated velocity during training only, so that the
 model would tolerate the real sensor noise. NOTHING IS INJECTED HERE: the real
@@ -37,15 +44,27 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+# The models are small: more CPU threads do not make them faster, and PyTorch's
+# default (every core) competes with libfranka's communication with the robot.
+# TORCH_THREADS overrides; 0 leaves PyTorch's default.
+_TORCH_THREADS = int(os.environ.get("TORCH_THREADS", 2))
+if _TORCH_THREADS > 0 and hasattr(torch, "set_num_threads"):
+    torch.set_num_threads(_TORCH_THREADS)
+
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
 # Root holding one folder per variant, each with a LATEST file naming its newest
-# run (train.py writes both). Override with PHYPUSH_CKPT_ROOT.
+# run (train.py writes both): <PHYPUSH_REPO>/phypush/results/checkpoints/<MODEL_TAG of
+# the start mode>. Override with PHYPUSH_CKPT_ROOT.
+try:
+    from .consts import START_MODE, PHYPUSH_REPO, MODEL_TAG
+except ImportError:            # an old consts.py: the approach runs, as before
+    START_MODE, PHYPUSH_REPO = "approach", os.path.expanduser("~/phypush_mujoco")
+    MODEL_TAG = {"approach": "data_cube_closed_gripper_multi_angle_mjx__noisy"}
 DEFAULT_CKPT_ROOT = os.path.expanduser(os.environ.get(
     "PHYPUSH_CKPT_ROOT",
-    "~/phypush_mujoco/phypush/results/checkpoints/"
-    "data_cube_closed_gripper_multi_angle_mjx__noisy"))
+    os.path.join(PHYPUSH_REPO, "phypush", "results", "checkpoints", MODEL_TAG[START_MODE])))
 
 # Weights inside a run folder: best | last | epoch<N> | an explicit path.
 # "best" is what evaluate.py / evaluate_real.py use by default.
@@ -56,12 +75,21 @@ ALL_VEL_VARIANTS = ("vel_only", "vel_manip_cond", "vel_dirmanip_cond",
                     "vel_manip_seq", "vel_dirmanip_seq", "vel_osim_seq",
                     "vel_eff_seq")
 
-# Which ones load by default: consts.PHYPUSH_VARIANTS. The PHYPUSH_VARIANTS
+# Which ones load by default: consts.ESTIMATOR_VARIANTS. The ESTIMATOR_VARIANTS
 # environment variable, when set, overrides it for one run.
+BACKENDS = ("both", "phypush", "proppush")
 try:
-    from .consts import PHYPUSH_VARIANTS as _CONST_VARIANTS
+    from .consts import ESTIMATOR_BACKENDS as _CONST_BACKENDS
+except ImportError:
+    _CONST_BACKENDS = "phypush"
+ESTIMATOR_BACKENDS = (os.environ.get("ESTIMATOR_BACKENDS", "").strip().lower()
+                      or str(_CONST_BACKENDS).strip().lower())
+if ESTIMATOR_BACKENDS not in BACKENDS:
+    raise ValueError(f"ESTIMATOR_BACKENDS must be one of {BACKENDS}, got {ESTIMATOR_BACKENDS!r}")
+try:
+    from .consts import ESTIMATOR_VARIANTS as _CONST_VARIANTS
     DEFAULT_VARIANTS = tuple(_CONST_VARIANTS)
-    VARIANTS_SOURCE = "consts.PHYPUSH_VARIANTS"
+    VARIANTS_SOURCE = "consts.ESTIMATOR_VARIANTS"
 except ImportError:            # imported outside the package, or an old consts.py
     DEFAULT_VARIANTS = ALL_VEL_VARIANTS
     VARIANTS_SOURCE = "estimators.ALL_VEL_VARIANTS"
@@ -441,12 +469,17 @@ def real_channel(window, prefix, log):
 # =============================================================================
 class PhyPushEstimator:
     """One trained run: its config, its standardization, its weights."""
+    backend = "transformer"
 
     def __init__(self, run_dir, weights=DEFAULT_WEIGHTS, device=None):
         self.run_dir = os.path.abspath(os.path.expanduser(run_dir))
         with open(os.path.join(self.run_dir, "config.json")) as f:
             self.cfg = json.load(f)
         cfg = self.cfg
+        self.start_mode = cfg.get("start_mode", "approach")   # runs before the modes
+        if self.start_mode != START_MODE:
+            raise ValueError(f"run trained on {self.start_mode} pushes, consts.START_MODE "
+                             f"is {START_MODE}: {self.run_dir}")
         self.variant = cfg["input_variant"]
         self.seq_len = int(cfg["seq_len"])
         self.trained_noise_sigma = float(cfg.get("vel_noise_sigma", 0.0) or 0.0)
@@ -488,7 +521,7 @@ class PhyPushEstimator:
         noise = (f"trained with velocity noise sigma {self.trained_noise_sigma:.6f} m/s "
                  f"(not injected at deployment)" if self.trained_noise_sigma > 0
                  else "trained without velocity noise")
-        lines = [f"[{self.variant}] {self.weights}",
+        lines = [f"[{self.variant} / PhyPush, {self.start_mode}] {self.weights}",
                  f"    inputs {self.real_columns}, cond_dim {self.cfg['cond_dim']}, "
                  f"seq_len {self.seq_len}, {noise}"]
         if self.stats is not None:
@@ -558,7 +591,7 @@ class PhyPushEstimator:
         xt = torch.from_numpy(x).to(self.device)
         ct = None if cond is None else torch.from_numpy(cond).to(self.device)
         preds, _, _ = self.model(xt, cond=ct)
-        return {"variant": self.variant,
+        return {"variant": self.variant, "backend": self.backend,
                 "m_est": float(preds[0, 0]), "mu_est": float(preds[0, 1]),
                 "z": z, "z_warn": any(abs(v) > Z_WARN for v in z.values())}
 
@@ -567,40 +600,76 @@ class PhyPushEstimator:
 # SEVERAL ESTIMATORS
 # =============================================================================
 def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGHTS,
-                    device=None, verbose=True):
-    """{variant: PhyPushEstimator} for every variant that loads.
+                    device=None, verbose=True, backends=None):
+    """{key: estimator} for every variant that loads: '<variant>' for PhyPush,
+    '<variant>_diffusion' for ProPPush.
 
-    variants None -> the PHYPUSH_VARIANTS env var if set, else
-    consts.PHYPUSH_VARIANTS.
+    variants None -> the ESTIMATOR_VARIANTS env var if set, else
+    consts.ESTIMATOR_VARIANTS. backends None -> the ESTIMATOR_BACKENDS env var if set,
+    else consts.ESTIMATOR_BACKENDS: both | phypush | proppush.
     A variant that fails to load is reported and left out, so one missing run
     does not stop the others.
     """
     source = "argument"
     if variants is None:
-        env = os.environ.get("PHYPUSH_VARIANTS", "").split()
+        env = os.environ.get("ESTIMATOR_VARIANTS", "").split()
         variants = env or list(DEFAULT_VARIANTS)
-        source = "PHYPUSH_VARIANTS env" if env else VARIANTS_SOURCE
+        source = "ESTIMATOR_VARIANTS env" if env else VARIANTS_SOURCE
     bank = {}
     if verbose:
+        print(f"[estimators] start mode: {START_MODE}")
         print(f"[estimators] variants: {list(variants)}  (from {source})")
+        print(f"[estimators] backends: {backends or ESTIMATOR_BACKENDS}")
         print(f"[estimators] root    : {root}")
         print(f"[estimators] weights : {weights}")
-    for v in variants:
+    backends = (backends or ESTIMATOR_BACKENDS).strip().lower()
+    if backends not in BACKENDS:
+        raise ValueError(f"backends must be one of {BACKENDS}, got {backends!r}")
+    want = []
+    if backends in ("both", "phypush"):
+        for v in variants:
+            want.append(v)
+            try:
+                est = PhyPushEstimator.from_variant(v, root=root, weights=weights,
+                                                    device=device)
+            except Exception as exc:                        # noqa: BLE001
+                print(f"[estimators] [skip] {v}: {type(exc).__name__}: {exc}")
+                continue
+            if est.variant != v:
+                print(f"[estimators] [skip] {v}: its config.json says "
+                      f"input_variant='{est.variant}'")
+                continue
+            bank[v] = est
+            if verbose:
+                print(est.describe())
+    prop_ok = backends in ("both", "proppush")
+    if prop_ok:
         try:
-            est = PhyPushEstimator.from_variant(v, root=root, weights=weights,
-                                                device=device)
+            from .diffusion_estimators import ProPPushEstimator, DEFAULT_DIFF_ROOT
         except Exception as exc:                            # noqa: BLE001
-            print(f"[estimators] [skip] {v}: {type(exc).__name__}: {exc}")
-            continue
-        if est.variant != v:
-            print(f"[estimators] [skip] {v}: its config.json says "
-                  f"input_variant='{est.variant}'")
-            continue
-        bank[v] = est
+            print(f"[estimators] [skip] every ProPPush variant: diffusion_estimators.py "
+                  f"failed to import ({type(exc).__name__}: {exc})")
+            want += [f"{v}_diffusion" for v in variants]
+            prop_ok = False
+    if prop_ok:
         if verbose:
-            print(est.describe())
+            print(f"[estimators] ProPPush root: {DEFAULT_DIFF_ROOT}")
+        for v in variants:
+            want.append(f"{v}_diffusion")
+            try:
+                est = ProPPushEstimator.from_variant(v, tf_root=root, device=device)
+            except Exception as exc:                        # noqa: BLE001
+                print(f"[estimators] [skip] {v}_diffusion: {type(exc).__name__}: {exc}")
+                continue
+            bank[f"{v}_diffusion"] = est
+            if verbose:
+                print(est.describe())
     if verbose:
-        print(f"[estimators] {len(bank)}/{len(variants)} loaded: {list(bank)}")
+        print(f"[estimators] {len(bank)}/{len(want)} loaded: {list(bank)}")
+        if backends == "both":
+            half = [v for v in variants if (v in bank) != (f"{v}_diffusion" in bank)]
+            if half:
+                print(f"[estimators] [note] only one half of the pair loaded for: {half}")
     return bank
 
 
@@ -640,7 +709,9 @@ def _main(argv):
                 print(f"  {v:<20} [error] {r['error']}")
             else:
                 z = ", ".join(f"{c} {val:+.2f}" for c, val in r["z"].items())
-                print(f"  {v:<20} m {r['m_est']:.3f} kg   mu {r['mu_est']:.4f}"
+                band = (f"  [{r['m_lo']:.3f}, {r['m_hi']:.3f}] kg / [{r['mu_lo']:.4f}, "
+                        f"{r['mu_hi']:.4f}]" if "m_lo" in r else "")
+                print(f"  {v:<28} m {r['m_est']:.3f} kg   mu {r['mu_est']:.4f}{band}"
                       + (f"   z: {z}" if z else "")
                       + ("   <-- arm input outside training range" if r["z_warn"] else ""))
 

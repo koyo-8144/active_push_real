@@ -1,0 +1,7 @@
+tag,domain,push_angle_deg,mass_n,mass_gt,mass_est,mass_err,mass_nrmse_pct,fric_n,fric_gt,fric_est,fric_err,fric_nrmse_pct
+vel_only_diffusion_gripper_closed,cube0.387-woodsmooth_0.3421,-108.0,1,0.387,0.625815,0.238815,13.5,1,0.3421,0.35611,0.01401,5.087
+vel_only_diffusion_gripper_closed,cube0.387-woodsmooth_0.3421,-72.0,1,0.387,0.249374,-0.137626,7.78,1,0.3421,0.410034,0.067934,24.667
+vel_only_diffusion_gripper_closed,cube0.387-woodsmooth_0.3421,72.0,1,0.387,0.281337,-0.105663,5.973,1,0.3421,0.435805,0.093705,34.025
+vel_only_gripper_closed,cube0.387-woodsmooth_0.3421,-108.0,1,0.387,0.598449,0.211449,11.953,1,0.3421,0.336768,-0.005332,1.936
+vel_only_gripper_closed,cube0.387-woodsmooth_0.3421,-72.0,1,0.387,0.245465,-0.141535,8.001,1,0.3421,0.393555,0.051455,18.684
+vel_only_gripper_closed,cube0.387-woodsmooth_0.3421,72.0,1,0.387,0.283655,-0.103345,5.842,1,0.3421,0.423455,0.081355,29.541
