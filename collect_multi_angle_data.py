@@ -38,13 +38,20 @@ from panda_py import libfranka, controllers
 
 from .consts import HOSTNAME, USER_NAME, PASSWORD, NUM_ACTION
 from .consts import (FIXED_Z, OBJ_SIZE, OBJ_SURFACE_PAIR, M_GT, MU_GT,
-                               OBJ, USE_MANUAL_ACTIONS, GRIPPER_MODE)
+                               OBJ, USE_MANUAL_ACTIONS, GRIPPER_MODE, OBJ_POS, _MAG)
 from .consts import (START_MODE, CONTACT_WAIT, CONTACT_SETTLE,
                      CONTACT_PUSH_DURATION, CONTACT_WINDOW_OFFSET)
 try:
     from .consts import CONTACT_RETREAT, CONTACT_RETREAT_SPEED, CONTACT_RETREAT_DELAY
 except ImportError:
     CONTACT_RETREAT, CONTACT_RETREAT_SPEED, CONTACT_RETREAT_DELAY = 0.0, 0.05, 0.0
+
+try:
+    from .consts import (PUSH_LEVEL, PUSH_HOLD_ORIENTATION, PUSH_HOLD_LINE, PUSH_K_ROT,
+                         PUSH_W_MAX, PUSH_K_LINE, PUSH_V_CORR_MAX)
+except ImportError:            # consts.py from before 2026-12-10: the push as before
+    PUSH_LEVEL = PUSH_HOLD_ORIENTATION = PUSH_HOLD_LINE = False
+    PUSH_K_ROT, PUSH_W_MAX, PUSH_K_LINE, PUSH_V_CORR_MAX = 5.0, 0.3, 5.0, 0.02
 
 log = logging.getLogger(__name__)
 
@@ -84,15 +91,10 @@ GRIPPER_OPEN_WIDTH = None
 #          objects exact: the eval scripts group by PUSH_ANGLE_DEG, and with random
 #          sampling two folders only share angles because they share a seed.
 #
-# push angle [deg] = a0 * 180, e.g.
-#     0.30 -> 54 deg      0.35 -> 63 deg      0.40 -> 72 deg      0.45 -> 81 deg
-#     0.50 -> 90 deg (lateral)    0.60 -> 108 deg     0.70 -> 126 deg
-# With NUM_RANDOM_TRIALS = None the session runs one trial per MANUAL_A0 entry,
-# so changing _MAG is all it takes to change the angle set.
+# The angle magnitudes _MAG are set in consts.py. With NUM_RANDOM_TRIALS = None the
+# session runs one trial per MANUAL_A0 entry, so changing consts._MAG is all it takes
+# to change the angle set.
 # =============================================================================
-_MAG = [0.30, 0.40, 0.50, 0.60, 0.70]
-# _MAG = [0.30, 0.325, 0.35, 0.375, 0.40, 0.425, 0.45, 0.475, 0.50]
-# _MAG = [0.30, 0.35, 0.40, 0.45]
 MANUAL_A0 = [-m for m in _MAG] + _MAG          # 2*len(_MAG) values, negative side first
 
 # a1 is only applied when NUM_ACTION == 2 (it sets the yaw offset in Phase 2); with
@@ -107,8 +109,7 @@ if NUM_RANDOM_TRIALS is None:
 RANDOM_SEED = 42
 
 # --- Geometry ---
-OBJ_POS = np.array([0.3, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
-# OBJ_POS = np.array([0.4, 0.0, FIXED_Z])  # 0.3 is fixed (same as simulation)
+# The object centre OBJ_POS is set in consts.py.
 
 
 # --- Push & data collection ---
@@ -164,7 +165,7 @@ ACC_SEARCH_RADIUS = 20
 
 # A lost robot connection: reconnect and repeat the trial this many times before
 # giving up, after waiting CONNECTION_WAIT s.
-CONNECTION_RETRIES = 1
+CONNECTION_RETRIES = 2
 CONNECTION_WAIT = 2.0
 
 
@@ -178,9 +179,6 @@ def _validate_config():
     if START_MODE == "contact" and NUM_ACTION == 2:
         raise ValueError("START_MODE='contact' pushes from where the set phase left the "
                          "hand; the Phase-2 yaw offset (NUM_ACTION == 2) is not supported.")
-    if START_MODE == "contact" and GRIPPER_MODE != "closed":
-        print("[WARNING] START_MODE='contact' with an opened gripper: the simulated "
-              "contact data were collected with the gripper closed only.")
     if not USE_MANUAL_ACTIONS:
         return
     if NUM_RANDOM_TRIALS > len(MANUAL_A0):
@@ -396,6 +394,8 @@ def set_gripper(gripper, closed, open_width):
         else:
             gripper.move(open_width, 0.1)
     except Exception as e:  # libfranka raises on "no object grasped"
+        if _is_connection_error(e):
+            raise           # a lost connection, not a failed grasp: reconnect and repeat
         print(f"Gripper {'close' if closed else 'open'}: ignoring libfranka warning: {e}")
     if not closed:
         width = float(gripper.read_once().width)
@@ -404,8 +404,9 @@ def set_gripper(gripper, closed, open_width):
                   f"(target {open_width:.4f} m)")
 
 
-def run_velocity_phase(panda, model, twist_world, duration, on_step=None):
-    """Cartesian velocity control along a fixed world twist for `duration` s.
+def run_velocity_phase(panda, model, twist_world, duration, on_step=None, twist_fn=None):
+    """Cartesian velocity control along a fixed world twist for `duration` s, or along
+    twist_fn(state) (a 6-vector, recomputed every tick) when given.
 
     The command is sent FIRST each tick, then on_step(state, J) does any logging,
     so heavier per-step computation does not delay the command. The controller is
@@ -423,7 +424,8 @@ def run_velocity_phase(panda, model, twist_world, duration, on_step=None):
                 t_tick = time.monotonic()
                 state = panda.get_state()
                 J = jacobian(model, state)
-                ctrl.set_control(np.linalg.pinv(J) @ twist_world)
+                tw = twist_world if twist_fn is None else twist_fn(state)
+                ctrl.set_control(np.linalg.pinv(J) @ tw)
                 if on_step is not None:
                     on_step(state, J)
                 worst = max(worst, time.monotonic() - t_tick)
@@ -467,6 +469,7 @@ class PushRecord:
     meff: list = field(default_factory=list)
     lam: list = field(default_factory=list)
     q: list = field(default_factory=list)        # (7,)
+    T: list = field(default_factory=list)        # (4, 4) EE pose O_T_EE, base frame
 
     def __len__(self):
         return len(self.vel)
@@ -475,6 +478,15 @@ class PushRecord:
         lengths = {k: len(v) for k, v in vars(self).items()}
         if len(set(lengths.values())) != 1:
             raise ValueError(f"PushRecord channels are not step-aligned: {lengths}")
+
+
+def ee_pose(model, state):
+    """Measured EE pose (4x4, base frame): libfranka's O_T_EE (column-major), or the
+    model's forward kinematics at kEndEffector if the state has no O_T_EE."""
+    T = getattr(state, "O_T_EE", None)
+    if T is None:
+        T = model.pose(KIN_FRAME, state)
+    return np.array(T, dtype=float).reshape(4, 4, order='F')
 
 
 class PushLogger:
@@ -496,6 +508,7 @@ class PushLogger:
         rec.meff.append(m_eff)
         rec.lam.append(lam)
         rec.q.append(np.array(state.q, dtype=float)[:NUM_ARM_JOINTS])
+        rec.T.append(ee_pose(self.model, state))
 
         twist = J @ np.asarray(state.dq)
         local = np.concatenate([self.R.T @ twist[0:3], self.R.T @ twist[3:6]])
@@ -507,6 +520,70 @@ class PushLogger:
         self._prev = vel.copy()
         rec.vel.append(vel)
         rec.acc.append(acc)
+
+
+def level_frame(R):
+    """R with its z axis (the push axis) made horizontal: z = horizontal part of R's z,
+    x = R's x with its z-component removed, y = z cross x. Also returns the pitch of R's
+    z axis in degrees (+ = pointing up)."""
+    z = R[:, 2].copy()
+    pitch = float(np.degrees(np.arcsin(np.clip(z[2], -1.0, 1.0))))
+    z[2] = 0.0
+    z /= np.linalg.norm(z) + 1e-12
+    x = R[:, 0] - (R[:, 0] @ z) * z
+    x /= np.linalg.norm(x) + 1e-12
+    return np.column_stack([x, np.cross(z, x), z]), pitch
+
+
+def rotvec(R):
+    """Rotation vector (axis * angle, rad) of a rotation matrix."""
+    c = np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)
+    ang = float(np.arccos(c))
+    if ang < 1e-9:
+        return np.zeros(3)
+    if ang > np.pi - 1e-6:
+        return np.zeros(3)               # 180 deg: never reached here
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    return w / (2.0 * np.sin(ang)) * ang
+
+
+def _clip_norm(v, vmax):
+    n = float(np.linalg.norm(v))
+    return v if n <= vmax else v * (vmax / n)
+
+
+class PushTwist:
+    """The push command, recomputed every tick:
+        linear  = speed * u                      (u: the push direction, fixed)
+                  - K_LINE * (offset from the straight line through p0 along u,
+                              sideways and vertical only)        if hold_line
+        angular = K_ROT * rotation from the current to the start orientation
+                                                                  if hold_rot
+    Each correction is limited (V_CORR_MAX, W_MAX). The along-push speed is never
+    corrected. Records the corrections it applied (for the log)."""
+
+    def __init__(self, model, u, speed, p0, R0, hold_rot, hold_line):
+        self.model, self.u, self.speed = model, np.asarray(u, float), float(speed)
+        self.p0, self.R0 = np.asarray(p0, float), np.asarray(R0, float)
+        self.hold_rot, self.hold_line = bool(hold_rot), bool(hold_line)
+        self.max_v_corr = 0.0
+        self.max_w = 0.0
+
+    def __call__(self, state):
+        lin = self.speed * self.u
+        ang = np.zeros(3)
+        if self.hold_rot or self.hold_line:
+            T = ee_pose(self.model, state)
+            if self.hold_line:
+                d = T[0:3, 3] - self.p0
+                perp = d - (d @ self.u) * self.u
+                corr = _clip_norm(-PUSH_K_LINE * perp, PUSH_V_CORR_MAX)
+                lin = lin + corr
+                self.max_v_corr = max(self.max_v_corr, float(np.linalg.norm(corr)))
+            if self.hold_rot:
+                ang = _clip_norm(PUSH_K_ROT * rotvec(self.R0 @ T[0:3, 0:3].T), PUSH_W_MAX)
+                self.max_w = max(self.max_w, float(np.linalg.norm(ang)))
+        return np.concatenate([lin, ang])
 
 
 def print_initial_state(model, state, u_push, run_checks):
@@ -559,35 +636,87 @@ def run_push_trial(panda, gripper, model, trial, a0, a1, x_dir, action_source,
     tag = "GRIPPER CLOSED" if gripper_closed else "GRIPPER OPENED"
     print(f"\n----- {tag} -----")
 
+    # Where the hand is at each stage: pitch of its pointing axis (+ = up; the IK
+    # target is level, 0) and height (target FIXED_Z). Printed and saved in the metadata.
+    stages = {}
+
+    def stage(name):
+        T = panda.get_pose()
+        pitch = level_frame(T[0:3, 0:3])[1]
+        stages[name] = (pitch, float(T[2, 3]))
+        print(f"  [pose] {name:<16} pitch {pitch:+.2f} deg, z {T[2, 3]:.4f} m "
+              f"({1e3 * (T[2, 3] - FIXED_Z):+.1f} mm from FIXED_Z)")
+
     # Phase 1, gripper, then the set phase that nudges into the pushset.
     if not move_to_ik(panda, get_pose_from_actions(a0, 0.0, x_dir), 0.2,
                       "Phase 1 (base pushset)"):
         return UNREACHABLE
+    stage("after Phase 1")
     set_gripper(gripper, gripper_closed, open_width)
-    R_set = panda.get_pose()[0:3, 0:3]
-    run_velocity_phase(panda, model, local_twist_command(R_set, V_PUSHSET_SPEED),
-                       SET_VELOCITY_DURATION)
+    T_set = panda.get_pose()
+    R_set = T_set[0:3, 0:3]
+    if PUSH_LEVEL or PUSH_HOLD_ORIENTATION or PUSH_HOLD_LINE:
+        # the set phase with the same corrections as the push: level, held, on its line
+        R_setl = level_frame(R_set)[0] if PUSH_LEVEL else R_set
+        run_velocity_phase(panda, model, local_twist_command(R_setl, V_PUSHSET_SPEED),
+                           SET_VELOCITY_DURATION,
+                           twist_fn=PushTwist(model, R_setl[:, 2], V_PUSHSET_SPEED,
+                                              T_set[0:3, 3], R_set,
+                                              PUSH_HOLD_ORIENTATION, PUSH_HOLD_LINE))
+    else:
+        run_velocity_phase(panda, model, local_twist_command(R_set, V_PUSHSET_SPEED),
+                           SET_VELOCITY_DURATION)
+    stage("after set phase")
     time.sleep(SETTLE_TIME)
+    stage("after settling")
 
     touch = None
     if START_MODE == "contact":
         # Push from rest from where the set phase left the hand (no move back);
         # the object is placed against the gripper by hand meanwhile.
         touch = wait_for_contact(trial, gripper_closed)
+        stage("object placed")
     # Back to the pushset (and the yaw offset, if used).
     elif not move_to_pushset(panda, a0, a1, x_dir):
         return UNREACHABLE
 
     # Phase 3: the recorded push, along the pushset frame captured once here.
     print("Phase 3: executing push...")
-    R_pushset = panda.get_pose()[0:3, 0:3]
+    T_start = panda.get_pose()
+    R_hand = T_start[0:3, 0:3]
+    R_level, pitch0 = level_frame(R_hand)
+    # The push frame: levelled (PUSH_LEVEL) or the hand's own, as before. Its z axis is
+    # the push direction, used for the command, v_local_z and the arm channels alike.
+    R_pushset = R_level if PUSH_LEVEL else R_hand
     u_push = push_direction(R_pushset)
+    print(f"  hand pitch at the push start {pitch0:+.2f} deg; push "
+          + ("levelled" if PUSH_LEVEL else "along the hand's axis")
+          + (", orientation held" if PUSH_HOLD_ORIENTATION else "")
+          + (", line held" if PUSH_HOLD_LINE else ""))
     print_initial_state(model, panda.get_state(), u_push, run_checks)
 
     logger = PushLogger(model, R_pushset, u_push)
+    twist = PushTwist(model, R_pushset[:, 2], V_PUSH_SPEED, T_start[0:3, 3], R_hand,
+                      PUSH_HOLD_ORIENTATION, PUSH_HOLD_LINE)
     worst_tick = run_velocity_phase(
         panda, model, local_twist_command(R_pushset, V_PUSH_SPEED),
-        PUSH_VELOCITY_DURATION, on_step=logger)
+        PUSH_VELOCITY_DURATION, on_step=logger,
+        twist_fn=twist if (PUSH_HOLD_ORIENTATION or PUSH_HOLD_LINE) else None)
+    if PUSH_HOLD_ORIENTATION or PUSH_HOLD_LINE:
+        print(f"  corrections used: max sideways/vertical {1e3 * twist.max_v_corr:.1f} mm/s, "
+              f"max angular {np.degrees(twist.max_w):.2f} deg/s")
+    push_meta = {"PUSH_LEVEL": int(PUSH_LEVEL),
+                 "PUSH_HOLD_ORIENTATION": int(PUSH_HOLD_ORIENTATION),
+                 "PUSH_HOLD_LINE": int(PUSH_HOLD_LINE),
+                 "PUSH_K_ROT": PUSH_K_ROT, "PUSH_W_MAX": PUSH_W_MAX,
+                 "PUSH_K_LINE": PUSH_K_LINE, "PUSH_V_CORR_MAX": PUSH_V_CORR_MAX,
+                 "HAND_PITCH_AT_START_DEG": f"{pitch0:.4f}",
+                 "MAX_LINE_CORRECTION_MM_S": f"{1e3 * twist.max_v_corr:.3f}",
+                 "MAX_ANGULAR_CORRECTION_DEG_S": f"{np.degrees(twist.max_w):.4f}",
+                 **{f"PITCH_DEG_{k.upper().replace(' ', '_')}": f"{v[0]:.4f}"
+                    for k, v in stages.items()},
+                 **{f"Z_M_{k.upper().replace(' ', '_')}": f"{v[1]:.5f}"
+                    for k, v in stages.items()}}
     if worst_tick > DT:
         print(f"  [WARNING] slowest control tick took {1e3 * worst_tick:.1f} ms "
               f"(> {1e3 * DT:.0f} ms period)")
@@ -603,7 +732,7 @@ def run_push_trial(panda, gripper, model, trial, a0, a1, x_dir, action_source,
     result = process_and_save_data(logger.rec, run_id=trial, action_0=a0, action_1=a1,
                                    x_dir=x_dir, action_source=action_source,
                                    save_dir=save_dir, gripper_closed=gripper_closed,
-                                   touch=touch)
+                                   touch={**(touch or {}), **push_meta}, R_push=R_pushset)
     if result and on_saved is not None:
         try:
             on_saved(result)
@@ -662,7 +791,7 @@ def _write_csv(path, header, rows):
 
 def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
                           action_source="random", save_dir=DATA_DIR,
-                          gripper_closed=True, touch=None):
+                          gripper_closed=True, touch=None, R_push=None):
     """Find the impact, cut the windows, and save CSVs, metadata and a plot.
 
     Worst manipulability is the MINIMUM over the 60-step inference window (what
@@ -838,6 +967,13 @@ def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
           f"{'gripper closed' if gripper_closed else 'gripper opened'})!")
     print(f"Saved to: {csv_dir}")
 
+    # --- EE trajectory log (where the hand actually went during the push) ---
+    try:
+        save_ee_trajectory(rec, R_push, pair_dir, csv_dir, vis_dir, base, run_id,
+                           action_0, gripper_closed, inf_s, inf_e)
+    except Exception as exc:                                # noqa: BLE001
+        print(f"  [ee traj] not saved: {type(exc).__name__}: {exc}")
+
     # Returned (truthy) instead of True, so a caller can use the push without
     # re-reading the CSVs. "window" holds exactly the 60 inference-window rows
     # of the columns the real-robot evaluation reads from *_100steps.csv.
@@ -855,6 +991,129 @@ def process_and_save_data(rec, run_id, action_0, action_1, x_dir,
         "window": {k: np.asarray(v[inf_s:inf_e], dtype=float)
                    for k, v in win_cols.items()},
     }
+
+
+# =============================================================================
+# 6b. EE TRAJECTORY LOG
+# =============================================================================
+EE_COLS = ["step", "t_s", "in_window",
+           "x", "y", "z",                                   # base frame [m]
+           "d_along_mm", "d_lateral_mm", "d_up_mm",         # from the push start [mm]
+           "rot_deg", "rot_x_deg", "rot_y_deg", "rot_z_deg", # rotation from the start
+           "push_axis_pitch_deg",                           # + = push axis tilted upward
+           "v_along", "v_lateral", "v_up",                  # [m/s], base-frame components
+           "commanded_v"]
+
+
+def _rotvec(R):
+    """Rotation vector (axis * angle, rad) of a rotation matrix."""
+    c = np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)
+    ang = float(np.arccos(c))
+    if ang < 1e-9:
+        return np.zeros(3)
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    return w / (2.0 * np.sin(ang)) * ang
+
+
+def save_ee_trajectory(rec, R_push, pair_dir, csv_dir, vis_dir, base, run_id, action_0,
+                       gripper_closed, inf_s, inf_e):
+    """Per control step of the push: the EE position and orientation (libfranka O_T_EE,
+    measured), split into along the push / sideways / up, relative to the push start.
+
+    Writes  csv/<base>_ee_traj.csv  (one row per step),  vis/<base>_ee_traj.png,  and one
+    row per push in  <pair>/ee_drift_summary.csv  (max / end vertical and sideways drift,
+    rotation), and prints that row.
+    """
+    T = np.asarray(rec.T, float)
+    n = len(T)
+    p = T[:, 0:3, 3]
+    R0 = T[0, 0:3, 0:3]
+    Rp = R_push if R_push is not None else R0
+    # horizontal push direction, horizontal sideways, world up
+    u = Rp @ np.array([0.0, 0.0, 1.0])
+    along = np.array([u[0], u[1], 0.0])
+    along /= np.linalg.norm(along) + 1e-12
+    up = np.array([0.0, 0.0, 1.0])
+    lat = np.cross(up, along)
+    d = p - p[0]
+    d_al, d_lat, d_up = d @ along, d @ lat, d @ up
+    rv = np.array([_rotvec(R0.T @ T[k, 0:3, 0:3]) for k in range(n)])      # in the start frame
+    rot = np.degrees(np.linalg.norm(rv, axis=1))
+    z_axis = T[:, 0:3, 2]                                                  # EE z = push axis
+    pitch = np.degrees(np.arcsin(np.clip(z_axis[:, 2], -1, 1)))
+    v = np.gradient(p, DT, axis=0) if n > 1 else np.zeros_like(p)
+    t = np.arange(n) * DT
+
+    path = os.path.join(csv_dir, f"{base}_ee_traj.csv")
+    _write_csv(path, EE_COLS, (
+        [k, f"{t[k]:.3f}", int(inf_s <= k < inf_e),
+         f"{p[k, 0]:.6f}", f"{p[k, 1]:.6f}", f"{p[k, 2]:.6f}",
+         f"{1e3 * d_al[k]:.3f}", f"{1e3 * d_lat[k]:.3f}", f"{1e3 * d_up[k]:.3f}",
+         f"{rot[k]:.4f}", *(f"{x:.4f}" for x in np.degrees(rv[k])), f"{pitch[k]:.4f}",
+         f"{v[k] @ along:.5f}", f"{v[k] @ lat:.5f}", f"{v[k] @ up:.5f}", V_PUSH_SPEED]
+        for k in range(n)))
+
+    win = slice(inf_s, inf_e)
+    summ = dict(
+        trial=run_id, base=base, gripper_closed=int(gripper_closed),
+        push_angle_deg=round(float(np.degrees(action_0 * np.pi)), 3), steps=n,
+        start_x=round(float(p[0, 0]), 5), start_y=round(float(p[0, 1]), 5),
+        start_z=round(float(p[0, 2]), 5),
+        travel_along_mm=round(1e3 * float(d_al[-1]), 2),
+        up_end_mm=round(1e3 * float(d_up[-1]), 3),
+        up_max_mm=round(1e3 * float(d_up.max()), 3),
+        up_min_mm=round(1e3 * float(d_up.min()), 3),
+        up_window_end_mm=round(1e3 * float(d_up[min(inf_e, n) - 1]), 3),
+        lateral_end_mm=round(1e3 * float(d_lat[-1]), 3),
+        lateral_maxabs_mm=round(1e3 * float(np.abs(d_lat).max()), 3),
+        rot_end_deg=round(float(rot[-1]), 3), rot_max_deg=round(float(rot.max()), 3),
+        pitch_start_deg=round(float(pitch[0]), 3), pitch_end_deg=round(float(pitch[-1]), 3),
+        up_per_100mm_along=round(float(d_up[-1] / d_al[-1] * 100) if abs(d_al[-1]) > 1e-4
+                                 else float("nan"), 3),
+        v_up_window_mean_mm_s=round(1e3 * float((v[win] @ up).mean()), 3))
+    spath = os.path.join(pair_dir, "ee_drift_summary.csv")
+    new = not os.path.exists(spath)
+    with open(spath, "a", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(summ))
+        if new:
+            wr.writeheader()
+        wr.writerow(summ)
+    print(f"--- EE trajectory: along {summ['travel_along_mm']:+.1f} mm, up end "
+          f"{summ['up_end_mm']:+.2f} mm (max {summ['up_max_mm']:+.2f}, min {summ['up_min_mm']:+.2f}), "
+          f"sideways end {summ['lateral_end_mm']:+.2f} mm, rotation end {summ['rot_end_deg']:.2f} deg, "
+          f"push-axis pitch {summ['pitch_start_deg']:+.2f} -> {summ['pitch_end_deg']:+.2f} deg ---")
+    print(f"Saved EE trajectory: {path}")
+
+    fig, ax = plt.subplots(4, 1, figsize=(11, 11), sharex=True)
+    for a in ax:
+        a.axvspan(inf_s, inf_e, color="yellow", alpha=0.15, label="60-step window")
+        a.grid(alpha=0.3)
+    ax[0].plot(d_al * 1e3, "b-")
+    ax[0].set_ylabel("along push [mm]")
+    ax[1].plot(d_up * 1e3, "r-", label="up")
+    ax[1].plot(d_lat * 1e3, "g-", label="sideways")
+    ax[1].axhline(0, color="k", lw=0.8)
+    ax[1].set_ylabel("drift [mm]")
+    ax[1].legend(fontsize=8)
+    ax[2].plot(rot, "k-", label="total")
+    for j, c in enumerate("xyz"):
+        ax[2].plot(np.degrees(rv[:, j]), lw=1, label=f"about start-frame {c}")
+    ax[2].set_ylabel("rotation from start [deg]")
+    ax[2].legend(fontsize=7, ncol=2)
+    ax[3].plot(1e3 * (v @ along), "b-", label="along")
+    ax[3].plot(1e3 * (v @ up), "r-", label="up")
+    ax[3].plot(1e3 * (v @ lat), "g-", label="sideways")
+    ax[3].axhline(1e3 * V_PUSH_SPEED, color="k", ls=":", lw=1, label="commanded")
+    ax[3].set_ylabel("EE velocity [mm/s]")
+    ax[3].set_xlabel("push step (10 ms)")
+    ax[3].legend(fontsize=7, ncol=4)
+    fig.suptitle(f"EE trajectory, trial {run_id} ({'closed' if gripper_closed else 'opened'}), "
+                 f"{np.degrees(action_0 * np.pi):+.1f} deg | up end {summ['up_end_mm']:+.2f} mm, "
+                 f"sideways end {summ['lateral_end_mm']:+.2f} mm, rot {summ['rot_end_deg']:.2f} deg")
+    fig.tight_layout()
+    fig.savefig(os.path.join(vis_dir, f"{base}_ee_traj.png"), dpi=110)
+    plt.close(fig)
+    return summ
 
 
 # =============================================================================
@@ -1021,18 +1280,22 @@ def run_random_poses(save_dir=DATA_DIR, on_saved=None):
 
     panda = None
     model = None
+    gripper = None
     saved = 0
 
     def reconnect(exc, what):
-        """Drop the broken connection and open a new one (panda, model)."""
-        nonlocal panda, model
+        """Drop the broken connections and open new ones (panda, model AND gripper:
+        the gripper has its own libfranka connection, which goes stale with the arm's)."""
+        nonlocal panda, model, gripper
         print(f"\n[connection] {exc}\n[connection] reconnecting to {HOSTNAME} "
               f"({what}) ...")
-        panda = None          # drop the old connection first
+        panda = None          # drop the old connections first
+        gripper = None
         time.sleep(CONNECTION_WAIT)
         panda = panda_py.Panda(HOSTNAME)
         model = panda.get_model()
-        print("[connection] reconnected.")
+        gripper = libfranka.Gripper(HOSTNAME)
+        print("[connection] reconnected (arm and gripper).")
 
     def robust(fn, what):
         """fn(panda) for a plain motion, reconnecting and repeating it on a lost

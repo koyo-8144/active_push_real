@@ -44,6 +44,15 @@ M_GT = 0.387
 SURFACE = "woodsmooth"
 
 USE_MANUAL_ACTIONS = True
+
+# Push-angle magnitudes for USE_MANUAL_ACTIONS (collect_multi_angle_data.py):
+# MANUAL_A0 = [-m for m in _MAG] + _MAG, negative side first; one trial per entry.
+# push angle [deg] = a0 * 180:
+#     0.30 -> 54 deg      0.35 -> 63 deg      0.40 -> 72 deg      0.45 -> 81 deg
+#     0.50 -> 90 deg (lateral)    0.60 -> 108 deg     0.70 -> 126 deg
+_MAG = [0.30, 0.40, 0.50, 0.60, 0.70]
+# _MAG = [0.30, 0.325, 0.35, 0.375, 0.40, 0.425, 0.45, 0.475, 0.50]
+# _MAG = [0.30, 0.35, 0.40, 0.45]
 CLOSE_GRIPPER_EVAL = True
 
 if OBJ == "cube":
@@ -93,7 +102,10 @@ REAL_MU_RANGE = REAL_MU_MAX - REAL_MU_MIN
 REAL_FRIC_RANGE = (REAL_M_MAX * REAL_MU_MAX * G) - (REAL_M_MIN * REAL_MU_MIN * G)
 
 
+# Object centre in the robot base frame (collect_multi_angle_data.py, plot_push_geometry.py).
+# x = 0.3 is the simulation's position (phypush_mujoco.CUBE_XY).
 OBJ_POS = np.array([0.3, 0.0, FIXED_Z])
+# OBJ_POS = np.array([0.4, 0.0, FIXED_Z])
 
 # =============================================================================
 # ONLINE ESTIMATION  (estimators.py, collect_estimate.py, plot_estimate_polar.py)
@@ -140,15 +152,53 @@ CONTACT_RETREAT_SPEED = 0.05     # m/s
 CONTACT_RETREAT_DELAY = 0.0      # s, wait after the push before backing off
 
 # =============================================================================
+# PUSH MOTION CORRECTIONS  (collect_multi_angle_data.py, the recorded push only)
+# =============================================================================
+# The EE log of 2026-12-10 showed the hand starting 1.9 deg tilted up, the push
+# command following that tilt (+2.6 mm over 80 mm), and the hand twisting ~1.8 deg and
+# veering ~4.7 mm sideways while it took up the load (nothing held its orientation).
+# The set phase (before the push) gets the same corrections when any is on.
+# PUSH_LEVEL            push along the HORIZONTAL part of the hand's pointing direction
+#                       (no upward / downward component in the command)
+# PUSH_HOLD_ORIENTATION turn the hand back to its orientation at the push start
+#                       (angular velocity = PUSH_K_ROT x rotation error, <= PUSH_W_MAX)
+# PUSH_HOLD_LINE        pull the hand back onto the straight push line, sideways and
+#                       vertically only (= PUSH_K_LINE x offset, <= PUSH_V_CORR_MAX); the
+#                       speed ALONG the push is never corrected, it is the measured signal
+# All False = the push as before 2026-12-10.
+PUSH_LEVEL = True
+PUSH_HOLD_ORIENTATION = True
+PUSH_HOLD_LINE = True
+PUSH_K_ROT = 5.0           # 1/s  (15 made the hand oscillate, period ~0.55 s; keep <= 5)
+PUSH_W_MAX = 0.3           # rad/s
+PUSH_K_LINE = 5.0          # 1/s  (same)
+PUSH_V_CORR_MAX = 0.02     # m/s
+
+# =============================================================================
 # TRAINED MODELS  (estimators.py)
 # =============================================================================
 # The training repo on this computer, and the checkpoint set of each start mode
 # (results/checkpoints/<tag>/ for PhyPush, results/diffusion/<tag>/ for ProPPush).
 PHYPUSH_REPO = os.path.expanduser(os.environ.get("PHYPUSH_REPO", "~/phypush_mujoco"))
-MODEL_TAG = {
+MODEL_TAG = {                     # gripper closed
     "approach": "data_cube_closed_gripper_multi_angle_mjx__noisy",
     "contact": "data_cube_closed_gripper_multi_angle_mjx_imp10_pads_contact__noisy",
 }
+MODEL_TAG_OPENED = {              # gripper opened (trained 2026-12-10, contact only)
+    "contact": "data_cube_opened_gripper_multi_angle_mjx_imp10_pads_contact__noisy",
+}
+
+
+def model_tag(mode=None, gripper="closed"):
+    """Checkpoint set of a start mode and gripper state. The models follow
+    GRIPPER_MODE: "closed" / "opened" load that set, "both" loads both sets and every
+    push is estimated with the models of its own gripper state."""
+    tags = MODEL_TAG if gripper == "closed" else MODEL_TAG_OPENED
+    mode = mode or START_MODE
+    if mode not in tags:
+        raise KeyError(f"no {gripper}-gripper models for START_MODE={mode!r} "
+                       f"(consts.MODEL_TAG{'' if gripper == 'closed' else '_OPENED'})")
+    return tags[mode]
 # Which estimators run for the variants in ESTIMATOR_VARIANTS:
 #   "both"      PhyPush '<variant>' AND ProPPush '<variant>_diffusion', as pairs (default)
 #   "phypush"   PhyPush Transformer only
@@ -157,11 +207,17 @@ MODEL_TAG = {
 ESTIMATOR_BACKENDS = "both"
 PROPPUSH_CKPT = "last"           # last | best  (evaluate_diffusion.py uses last)
 PROPPUSH_N_Z = 100               # samples per push
+# Push-by-push figure: False = one estimates_<session>.png with every estimator's line;
+# True = that figure AND one per variant (its PhyPush and ProPPush lines together) in
+# estimates_<session>_lines/<variant>.png. Env SAVE_EACH_LINE overrides.
+SAVE_EACH_LINE = False
 
 # Gripper state(s) pushed at every angle: "closed", "opened" or "both".
 # Read by collect_multi_angle_data.py and collect_estimate.py (which pushes),
 # and by plot_estimate_polar.py (which images to draw).
 # "both" pushes closed first, then opened, as before.
+# The models follow it too (consts.model_tag): "opened" loads the opened-gripper
+# checkpoints, "both" loads both sets and estimates each push with its own state's models.
 GRIPPER_MODE = "closed"
 
 # =============================================================================

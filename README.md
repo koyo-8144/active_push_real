@@ -43,6 +43,8 @@ python stopping_sequences.py          # step 5: push-by-push stopping demo -> re
 | `proppush_fusion.py` | Handoff §3.3 ProPPush version and metric 4. Combines per-push ProPPush spreads as independent Gaussians in log space (precision-weighted). CSV mode: diagonal only (no m–μ covariance in the CSV), per-push log-sd from the delta method `sd/est`. Reports coverage of the fused 95 % interval vs n, the ratio S²/mean(per-push variance), and coverage when the fused variance is inflated by the bias floor B² measured on the other 8 objects. |
 | `stopping_sequences.py` | Offline stopping-rule demo. For every configuration, N (default 10) random orders of its real pushes (each angle once; the same seeded orders as `replay_sessions.py`). After each push: NRMSE of the running estimate and of the single push, the single-push estimates with the truth, the running mean (log-space average) with ±2·SE and ±2·√(SE² + B_other²) bands (B_other = bias floor on the other 8 objects), the scatter s_n and the plain SE_n = s_n/√n with the τ line. Mass and μ stop separately (first n ≥ n0 with SE ≤ τ, else all pushes); the session ends when both have stopped and both keep updating until then. Writes `results/sequences/<variant>_<backend>/<config>/seq01..seqNN.png` (5 rows × mass/μ), `<config>/overview.png` (all sequences overlaid), `sequences.csv` (every push), `stops.csv` (one row per sequence: stop push, value and NRMSE at the session end, whether each band contains the truth), `report.txt`. |
 | `bias_band.py` | Analysis of the bias-aware band estimate ± 2·√(SE² + B²) at the session end (same 200 orders, plain SE, both quantities stop; m, μ, m·μ). B_obj = bias floor on the other 8 objects; B_new = other objects AND other surfaces (a new material). Per run (`results/bias_band/<variant>_<backend>/`): `1_allowance_vs_bias.png` (each configuration's all-push bias against its ±2·B_obj), `2_coverage_per_config.png` (truth inside ±2·SE / bias-aware / new-surface band, per configuration), `3_coverage_vs_pushes.png` (coverage after n pushes, CI over objects), `4_coverage_vs_width.png` (coverage as the multiplier z grows, against band width), `per_config.csv`, `5_calibration_splits.png` + `calibration_splits.csv` (every split of the 9 objects into calibration and test objects, default 6/3 = 84 splits: B is learnt on the calibration objects only and coverage is scored on the test objects only; all surfaces of an object stay on one side). Across runs: `summary.png` (coverage bars plus the equations (1)–(7) behind them: error, session, stop rule, bands, measured coverage, the normal-model 95.4 % claim, width), `summary.csv`, `report.txt`, `per_config_all.csv`, `splits_summary.png` (box per run and band over the splits), `splits_report.txt`, `splits_all.csv`. |
+| `online_estimation.py` | (robot + simulation, 2026-12-09) The post-push half of `collect_estimate.py`, moved out of it unchanged so `collect_estimate_sim.py` runs the same code: `OnlineEstimator(bank, data_dir, pair, m_gt, mu_gt, start_mode, gripper_dir, session, source, live, polar, intersection, hdr, alpha, vel_note)`; `__call__(result)` estimates, prints, appends the CSV (new last column `source` = real / sim), redraws the push-by-push PNG, saves the ProPPush samples npz and intersection figures; `finish(hold)` = summary + polar + end-of-session intersections + live-window hold. `EstimatePlot`, `live_enabled`. `collect_estimate.py` is now only its configuration and `main()`. |
+| `analyze_contact_real.py` | (2026-12-09) Analysis of the contact-start online sessions (real or simulated, `--root`): error per session and estimator, estimate vs push angle, window speed ramp and arm channels vs estimate, ProPPush interval coverage, per-angle 90 % intersections; writes `report.txt`, CSVs and fig1-fig4 to `<root>/analysis/`. |
 | `summary.py` | Collects decompose + replay + fusion into `results/summary/summary.csv`, `summary.png`, `summary_report.txt`. **Per configuration:** `per_config_summary.csv`, `per_config_report.txt` (NRMSE after 1 push / 3 / all, Top-1, bias, n*, coverage; mean of the 6 runs) and `per_config_floor.png` (heatmap configuration × run of the all-push NRMSE). |
 
 ## Notes / caveats
@@ -54,79 +56,164 @@ python stopping_sequences.py          # step 5: push-by-push stopping demo -> re
 
 ## Simulation counterpart of the robot's online estimation (`collect_estimate_sim.py`)
 
-Pushes the cube at the robot's 10 angles in MJX, cuts the same 60-step window, runs the same PhyPush estimators
-and writes the same CSV / push-by-push PNG / polar charts as the robot's `collect_estimate.py` (`source = sim`).
+Does what `collect_estimate.py` does, with MJX in place of the robot (updated 2026-12-09):
+- start mode from `consts.START_MODE` (approach | contact); the PushConfig is built from the settings JSONs of that
+  mode's TRAINING collection (`collected_data/<MODEL_TAG without __noisy>/*.settings_*.json`), so the simulated
+  pushes are the training pushes; it stops if that PushConfig pushes in the other mode;
+- same angles (`--angles`, the robot's `_MAG` sets), same 60-step window (approach: impact rule; contact: push start +
+  window offset, checked against the robot's `CONTACT_WINDOW_OFFSET - 1`);
+- the SAME post-push code as the robot: `online_estimation.OnlineEstimator` (PhyPush and / or ProPPush per variant,
+  `ESTIMATOR_VARIANTS` / `ESTIMATOR_BACKENDS`, printed table, CSV, push-by-push PNG, ProPPush samples npz and
+  intersection figures, polar charts), `source = sim` in every row;
+- each push's channels in the robot's data layout, so `analyze_contact_real.py --root data_estimate_sim_contact`
+  and `estimators.py <csv>` run on simulated sessions unchanged.
 
 Layout (no package folder, no `__init__.py`):
 
 ```
 ~/mujoco_playground_ap/active_pushing/
     collect_estimate_sim.py
-    consts.py  estimators.py  online_estimation.py  plot_estimate_polar.py   (copied from the robot, UNCHANGED;
-                                                                             or keep them elsewhere: --shared-dir)
+    consts.py  estimators.py  diffusion_estimators.py  estimate_intersection.py
+    online_estimation.py  plot_estimate_polar.py        (copied from the robot, UNCHANGED; or --shared-dir)
 ~/mujoco_playground_ap/data_collection/phypush_mjx.py, phypush_mujoco.py      (simulator, --sim-dir)
-~/mujoco_playground_ap/phypush/vel_noise_model.json                           (sigma_inject, --noise-model)
+~/mujoco_playground_ap/phypush/vel_noise_model[_contact].json                 (sigma_inject, --noise-model)
+~/mujoco_playground_ap/phypush/results/checkpoints/<MODEL_TAG>/, proppush/results/diffusion/<MODEL_TAG>/
 ```
 
-The shared files import each other with relative imports (`from .consts import ...`). The script registers a
-package named `active_proppush` (the robot's folder name) pointing at `--shared-dir` before importing them, so
-those imports work without a package folder and without editing the files.
+`PHYPUSH_REPO` defaults to `~/mujoco_playground_ap` in this script (on the robot it is `~/phypush_mujoco`), so the
+model roots follow `consts.MODEL_TAG[START_MODE]` without setting `PHYPUSH_CKPT_ROOT`.
 
 Commands (from `~/mujoco_playground_ap/active_pushing`):
 
 ```bash
-# needs jax + mujoco (uv project env) plus torch and pandas:
-uv run --with torch --with pandas python collect_estimate_sim.py --api-check   # simulator API; stops
-export PHYPUSH_CKPT_ROOT=~/mujoco_playground_ap/phypush/results/checkpoints/data_cube_closed_gripper_multi_angle_mjx__noisy
-python collect_estimate_sim.py                    # consts.py's configuration (OBJ must be "cube")
-python collect_estimate_sim.py --configs cube0.922-woodsmooth_0.3421 cube1.98-rubber_0.4334 --repeats 5
-python collect_estimate_sim.py --vel-noise off    # clean sim velocity
-python collect_estimate_sim.py --polar-only       # polar charts over all saved sim sessions (--sessions latest | ids)
-
-# the real online sessions' cube configurations (placon cannot be simulated)
-export PHYPUSH_CKPT_ROOT=$HOME/mujoco_playground_ap/phypush/results/checkpoints/data_cube_closed_gripper_multi_angle_mjx__noisy
 SIM="uv run --with torch --with pandas python collect_estimate_sim.py"
-for c in cube0.387-woodrough_0.255 cube0.387-woodsmooth_0.3421; do
-  LIVE_PLOT=off $SIM --configs $c --angles all     --repeats 2 --tag allangles
-  LIVE_PLOT=off $SIM --configs $c --angles only108 --tag only108
-  LIVE_PLOT=off $SIM --configs $c --angles only54  --tag only54
-done
-LIVE_PLOT=off $SIM --configs cube0.387-woodrough_0.255 --obj-x 0.4 --repeats 2 --tag allangles_objposx04
-
-# with videos (one mp4 per push)
-SIMV="uv run --with torch --with pandas --with imageio --with imageio-ffmpeg python collect_estimate_sim.py"
-LIVE_PLOT=off $SIMV --configs cube0.387-woodrough_0.255 --video push
+$SIM --api-check                                    # simulator API + the push-mode PushConfig fields; stops
+LIVE_PLOT=off $SIM                                  # consts.py's cube, START_MODE, variants, backends
+LIVE_PLOT=off $SIM --angles fine9                   # the robot's 9-step 54..90 deg set (also: all, le90, four)
+LIVE_PLOT=off $SIM --configs cube0.387-woodsmooth_0.3421 cube1.98-rubber_0.4334 --repeats 5
+LIVE_PLOT=off ESTIMATOR_BACKENDS=phypush $SIM       # PhyPush only (fast)
+LIVE_PLOT=off $SIM --vel-noise off                  # clean sim velocity
+$SIM --polar-only --sessions latest                 # polar charts over saved sim sessions
+uv run --with pandas python analyze_contact_real.py --root data_estimate_sim_contact   # same analysis as real
 ```
 
 | Option | Meaning |
 |---|---|
 | `--configs` | cube configurations, e.g. `cube0.922-rubber_0.4334` (default: `consts.py`); non-cube refused |
-| `--angles` | `all` (default), `only54`, `only108` (the robot's `_MAG` sets: 5 pushes at -angle, then 5 at +angle), or a0 magnitudes `0.3,0.6` |
-| `--tag` | output-folder suffix like the real sessions: `--tag only108` -> `estimates/cube0.387-woodrough_0.255_only108/` (also written as the pair name in the CSV) |
-| `--obj-x X` | cube centre x in m (default 0.30, the robot's OBJ_POS); the real `*_objposx04` sessions used 0.4. Sets `phypush_mujoco.CUBE_XY` in memory before the simulator is built (file not edited) |
-| `--video off/push/session` | replay the pushes in MuJoCo (scene camera `overview`) and save `videos_<session>/trialNN_<angle>.mp4` or `session.mp4`; green bar = the 60 steps the estimators see; only the 3 s push phase is logged by MJX. Needs `--with imageio --with imageio-ffmpeg` |
-| `--video-every N`, `--video-size WxH` | render every Nth 10 ms step (default 2 = 50 fps, real time); frame size (default 640x480) |
+| `--angles` | `all` (default, ±54..126), `le90`, `fine9`, `four`, `only54`, `only108`, or a0 magnitudes `0.3,0.6` |
+| `--tag` | output-folder suffix: `--tag only108` -> `estimates/gripper_closed/<pair>_only108/` |
+| `--obj-x X` | cube centre x in m (default 0.30); sets `phypush_mujoco.CUBE_XY` in memory |
+| `--video off/push/session`, `--video-every`, `--video-size` | replay videos (needs imageio + imageio-ffmpeg) |
 | `--repeats N`, `--noise-seed S` | N sessions per configuration with noise seeds S..S+N-1 |
-| `--vel-noise on/off` | inject `sigma_inject` into the sim velocity (default on, matches the noisy real input) |
-| `--sim-dir` | folder with `phypush_mjx.py` (default `~/mujoco_playground_ap/data_collection`) |
-| `--shared-dir` | folder with the 4 shared files (default: the script's folder, `active_pushing/`) |
-| `--menagerie` | mujoco_menagerie folder (default: the training settings' path if it still exists, else the same path under `mujoco_playground_ap`, else PushConfig's default) |
-| `--settings '<glob>'` | training collection's `*.settings_*.json` (default: `<sim-dir>/collected_data/...` or `~/mujoco_playground_ap/collected_data/...`); stops if they disagree |
-| `--torch-device` | PhyPush models' device (default `cpu`, leaves the GPU to JAX) |
-| `--api-check` / `--polar-only` | see above |
+| `--vel-noise on/off` | inject `sigma_inject` (default on); compared with the models' training sigma |
+| `--noise-model` | default `../phypush/vel_noise_model.json` (approach) / `vel_noise_model_contact.json` (contact) |
+| `--settings '<glob>'` | training collection settings (default: the START_MODE dataset's folder); stops if they disagree |
+| `--sim-dir`, `--shared-dir`, `--menagerie`, `--torch-device` | as before |
 
-Environment as on the robot: `LIVE_PLOT`, `LIVE_PLOT_HOLD`, `POLAR`, `PHYPUSH_CKPT_ROOT`, `ESTIMATOR_VARIANTS`,
-`ESTIMATE_DATA_DIR` (default `active_pushing/data_estimate_sim`).
+Environment as on the robot: `LIVE_PLOT`, `LIVE_PLOT_HOLD`, `POLAR`, `INTERSECTION`, `INTERSECTION_HDR`,
+`INTERSECTION_ALPHA`, `ESTIMATOR_VARIANTS`, `ESTIMATOR_BACKENDS`, `PHYPUSH_REPO`, `PHYPUSH_CKPT_ROOT`,
+`PROPPUSH_CKPT_ROOT`, `ESTIMATE_DATA_DIR` (default `active_pushing/data_estimate_sim[_contact]`).
 
-Outputs in `data_estimate_sim/estimates/<pair>/`: `estimates_<session>.csv`, `estimates_<session>.png`,
-`polar_<session>/` (shared code) and `postures_<session>.csv` (IK joint angles per angle, if the sim reports `q_ik`).
-Sessions are named `<time>-sim-s<seed>`. Per session the console prints the checks: window = 60 values and starts where
-the real collector's rule puts it, and the largest |z| of the arm inputs per variant (should be <= 3 in simulation).
+Outputs (same tree as the robot): `data_estimate_sim[_contact]/estimates/gripper_closed/<pair>/` with
+`estimates_<session>.csv/.png/_samples.npz`, `intersection_<session>/`, `polar_<session>/`, `postures_<session>.csv`;
+and `data_estimate_sim[_contact]/manual_multi_angle[_contact]/gripper_closed/<pair>/csv/trial<k>_<session>_{full,100steps}.csv`
++ `trial<k>_<session>_metadata.csv`. Sessions are named `<time>-sim-s<seed>`.
 
-Assumptions to confirm with `--api-check` (written without the simulator files): `MjxPush.run(masses, mus, thetas)`
-takes degrees; `to_results` returns one dict per push in input order with full-push arrays of the six window columns;
-`noise_source` is given the noise-model path; `summarize_window(res)["inf_sl"]` is the window. Not done yet: `--real-layout` (`P.write_push`) and the written-CSV window-equality check. Tested only with stand-in simulator and
-estimator modules.
+Assumptions to confirm with `--api-check`: `MjxPush.run(masses, mus, thetas)` takes degrees; `to_results` returns
+one dict per push with full-push arrays of the six window columns; the start mode / anchor / window offset are
+PushConfig fields recorded in the settings JSONs. Tested only with stand-in simulator and estimator modules.
+
+## Estimation in a separate process, gripper reconnect (2026-12-10)
+
+- `collect_estimate.py` runs the estimation in its own process by default (`ESTIMATE_PROCESS=worker`, at
+  `nice +ESTIMATE_NICE`, default 10). It loads the models before the robot connects; the robot process
+  then only hands each saved push over (< 1 ms) and goes on. Torch, matplotlib and the polar /
+  intersection figures no longer run in the process that holds the libfranka connection. At the end
+  it waits for the worker to finish the remaining pushes and the end-of-session figures. Ctrl-C stops
+  the robot only; the pushes already handed over are still estimated. `ESTIMATE_PROCESS=inline` = the old way.
+- After a lost connection the GRIPPER is reconnected too (`libfranka.Gripper` has its own connection,
+  which went stale with the arm's: "TCP send bytes: Timeout" on the repeat). `set_gripper` no longer
+  swallows a connection error. `CONNECTION_RETRIES` = 2.
+
+## Push corrections: level push, held orientation and line (2026-12-10)
+
+The first EE log showed the hand 1.9 deg tilted up at the push start, the command following that tilt (≈ 2.6 mm
+rise over 80 mm), and the hand twisting ~1.8 deg and veering ~4.7 mm sideways while it took up the load.
+`consts.py`, all on by default:
+- `PUSH_LEVEL`: the push frame's z axis is the HORIZONTAL part of the hand's pointing direction (`level_frame`);
+  the command, `v_local_z`, the arm channels' direction and the back-off all use it.
+- `PUSH_HOLD_ORIENTATION`: angular velocity = `PUSH_K_ROT` (5 /s) × rotation from the current to the START
+  orientation, ≤ `PUSH_W_MAX` (0.3 rad/s). The start tilt itself is kept (no jump at the push start); only
+  further twisting is undone.
+- `PUSH_HOLD_LINE`: linear correction = −`PUSH_K_LINE` (5 /s) × the offset from the straight line through the
+  start point, sideways and vertical components only, ≤ `PUSH_V_CORR_MAX` (20 mm/s). The speed along the push
+  is never corrected (it is the measured signal).
+`PushTwist` computes the twist every tick (`run_velocity_phase(..., twist_fn=)`); the largest corrections used are
+printed after the push and written to the metadata with the settings and the start pitch
+(`PUSH_LEVEL`, `PUSH_HOLD_*`, `HAND_PITCH_AT_START_DEG`, `MAX_LINE_CORRECTION_MM_S`, `MAX_ANGULAR_CORRECTION_DEG_S`).
+All three False = the push as before. Pushes recorded with and without the corrections are different
+experiments; compare them only knowingly.
+
+### Second log (gains 5 /s) and changes
+With the corrections the end drift was gone (up −0.17 mm, sideways +0.13 mm, rotation 0.13 deg, against
++3.25 mm, +4.54 mm, 1.90 deg before), but inside the window the hand still twisted up to 1.47 deg and veered
+3.85 mm (≈ 0.24 s) and rose 1.25 mm (≈ 0.46 s) before being pulled back; the 1.9 deg start tilt is kept by
+design. Now: gains 15 /s (`PUSH_K_ROT`, `PUSH_K_LINE`); the SET PHASE gets the same corrections (it pushed
+150 mm along the tilted axis before); and the hand's pitch and height are printed and saved
+(`PITCH_DEG_*`, `Z_M_*` in the metadata) after Phase 1, after the set phase, after settling and after the
+object is placed, to find where the 1.9 deg tilt comes from. If the hand oscillates, lower the gains to 10.
+
+### Third log (gains 15 /s): oscillation, gains back to 5
+With 15 /s the hand oscillated (sideways turning points at steps 25, 54, 80: period ≈ 0.55 s; up −1.5..+1.5 mm,
+sideways −2.7..+4.5 mm), and the speed ALONG the push swung 51–110 mm/s (sd 18 mm/s after step 20, against
+5 mm/s with 5 /s): the corrections fight the arm's own lag. Gains are back to 5 /s. The levelled, corrected SET
+PHASE did help: the hand's pitch at the push start was 0.59 deg instead of 1.89 deg.
+
+## EE trajectory log (2026-12-10)
+
+Every push now also records the measured EE pose (libfranka `O_T_EE`) at each control step and writes
+- `csv/<base>_ee_traj.csv`: per step the base-frame position, the displacement from the push start split into
+  along the push / sideways / up [mm], the rotation from the start (total and about the start frame's x, y, z),
+  the pitch of the push axis, the EE velocity components, and whether the step is in the 60-step window;
+- `vis/<base>_ee_traj.png`: those curves;
+- one row per push in `<pair>/ee_drift_summary.csv` (end / max / min up, sideways, rotation, pitch, up per 100 mm
+  travelled), also printed after the push (`--- EE trajectory: ... ---`).
+`collect_multi_angle_data.py`: `PushRecord.T`, `ee_pose`, `save_ee_trajectory`, `EE_COLS`.
+
+## Loaded model folders (2026-12-10)
+
+At start-up `load_estimators` prints a LOADED MODEL FOLDERS block: for every PhyPush estimator its run folder
+and weight file; for every ProPPush estimator its diffusion run folder, checkpoint, and the PhyPush run inside it
+(`estimators.loaded_folders(bank, gripper)`). `collect_estimate.py` also writes it to
+`estimates/gripper_<mode>/<pair>/models_<session>.txt`.
+
+## One figure per estimator (`SAVE_EACH_LINE`, 2026-12-10)
+
+`consts.SAVE_EACH_LINE = True` (or `SAVE_EACH_LINE=1` in front of the command) keeps `estimates_<session>.png` with every
+line and also writes one figure per variant, redrawn after every push:
+`estimates/gripper_<mode>/<pair>/estimates_<session>_lines/<variant>.png`, with that variant's PhyPush line (circles)
+and ProPPush line (squares + 95 % intervals) together. `False` (default): only the combined figure, as before. Same in
+`collect_estimate_sim.py`. Implemented in `online_estimation.OnlineEstimator(save_each_line=...)`.
+
+## Gripper state and the models (2026-12-10)
+
+`consts.GRIPPER_MODE` now also picks the checkpoint set (`consts.model_tag(START_MODE, gripper)`):
+
+| GRIPPER_MODE | PhyPush checkpoints / ProPPush diffusion runs loaded |
+|---|---|
+| `closed` | `MODEL_TAG[START_MODE]` (`data_cube_closed_gripper_..._contact__noisy`) |
+| `opened` | `MODEL_TAG_OPENED[START_MODE]` (`data_cube_opened_gripper_multi_angle_mjx_imp10_pads_contact__noisy`) |
+| `both` | both sets; each push is estimated with the models of its own gripper state |
+
+- `estimators.ckpt_root(gripper)`, `diffusion_estimators.diff_root(gripper)`; `load_estimators(gripper=...)`.
+  Overrides: `PHYPUSH_CKPT_ROOT` / `PROPPUSH_CKPT_ROOT` (closed), `..._OPENED` (opened).
+- Every loaded run must have been trained on that gripper state (`gripper` in its config.json; absent =
+  closed), so a closed model can never be used on an opened push by mistake.
+- `[estimators] start mode: contact, gripper opened` and `[vel_only / PhyPush, contact, gripper opened]`
+  at start-up show what was loaded; the `checkpoint` column of the estimates CSV names it per push.
+- Opened-gripper models exist for contact only; `START_MODE = "approach"` with `GRIPPER_MODE = "opened"` stops
+  with a message.
+- `collect_estimate_sim.py` (MJX, closed gripper only) always loads the closed set.
 
 ## Contact-start pushing and the contact-mode models (2026-12-09)
 
@@ -207,14 +294,20 @@ Not run on the robot or with torch yet (tested here with stand-in robot modules)
 
 ### Lost robot connection (`libfranka: UDP receive: Timeout`)
 
-The PC stopped receiving the robot's state packets. It is a communication failure, not
-an estimation error. Most often seen at the first motion after the estimation work
-between pushes, which grows during a session (ProPPush sampling + figures over all
-pushes so far). What the code now does:
-- `estimators.py` caps PyTorch at `TORCH_THREADS` (default 2) CPU threads, so it does not
-  take every core from libfranka's communication;
-- `collect_estimate.py` prints `[time] estimation X s, everything after the push Y s`;
-- `collect_multi_angle_data.py` reconnects and repeats the trial once
-  (`CONNECTION_RETRIES`, `CONNECTION_WAIT`) instead of ending the session.
-If it keeps happening: `INTERSECTION=end` (figures once at the end), `POLAR=end`, a
-dedicated network link to the robot, and a real-time kernel.
+The PC stopped receiving the robot's state packets: a communication failure, not an
+estimation error. After a timeout the old connection is dead (every later command times
+out too), so the code reconnects (`CONNECTION_RETRIES`, `CONNECTION_WAIT` in
+`collect_multi_angle_data.py`):
+- a push trial is repeated from Phase 1 (contact mode: re-place the object if it moved);
+- the lift-and-return before the sign change is repeated as "lift straight up from
+  where the hand is, then neutral" (it never goes back down next to the object);
+- a skipped trial's move to start and the final return to neutral are repeated.
+
+Also: `estimators.py` caps PyTorch at `TORCH_THREADS` (default 2) CPU threads, and
+`collect_estimate.py` prints `[time] estimation X s, everything after the push Y s`.
+A session of 20261209 timed out with only 2.3 s of work after the push, so the
+between-push computation is probably not the main cause. Things to check on the PC:
+`uname -a` (a PREEMPT_RT kernel?), the CPU frequency governor (`performance`), a direct
+cable to the robot rather than a shared switch, no Desk browser streaming over the same
+link, and libfranka's `communication_test` example to measure packet loss.
+

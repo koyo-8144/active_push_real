@@ -32,12 +32,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .estimators import PhyPushEstimator, find_run, Z_WARN, DEFAULT_CKPT_ROOT, START_MODE
-from .consts import PHYPUSH_REPO, MODEL_TAG, PROPPUSH_CKPT, PROPPUSH_N_Z
+from .estimators import (PhyPushEstimator, find_run, Z_WARN, DEFAULT_CKPT_ROOT, START_MODE,
+                         DEFAULT_GRIPPER)
+from .consts import PHYPUSH_REPO, model_tag, PROPPUSH_CKPT, PROPPUSH_N_Z
 
-DEFAULT_DIFF_ROOT = os.path.expanduser(os.environ.get(
-    "PROPPUSH_CKPT_ROOT",
-    os.path.join(PHYPUSH_REPO, "proppush", "results", "diffusion", MODEL_TAG[START_MODE])))
+
+def diff_root(gripper=None):
+    """<PHYPUSH_REPO>/proppush/results/diffusion/<model_tag(START_MODE, gripper)>.
+    PROPPUSH_CKPT_ROOT (closed) / PROPPUSH_CKPT_ROOT_OPENED (opened) override it."""
+    gripper = gripper or DEFAULT_GRIPPER
+    env = os.environ.get("PROPPUSH_CKPT_ROOT" + ("" if gripper == "closed" else "_OPENED"))
+    return os.path.expanduser(env or os.path.join(
+        PHYPUSH_REPO, "proppush", "results", "diffusion", model_tag(START_MODE, gripper)))
+
+
+DEFAULT_DIFF_ROOT = diff_root()
 
 
 # =============================================================================
@@ -174,7 +183,7 @@ class ProPPushEstimator:
     backend = "diffusion"
 
     def __init__(self, run_dir, ckpt=PROPPUSH_CKPT, tf_root=DEFAULT_CKPT_ROOT, device=None,
-                 n_z=PROPPUSH_N_Z, seed=0):
+                 n_z=PROPPUSH_N_Z, seed=0, gripper=None):
         self.run_dir = os.path.abspath(os.path.expanduser(run_dir))
         with open(os.path.join(self.run_dir, "config.json")) as f:
             self.cfg = cfg = json.load(f)
@@ -192,7 +201,8 @@ class ProPPushEstimator:
                     f"is not under {os.path.join(tf_root, self.variant)} (copy that run too)")
             trun = local
         self.guide = PhyPushEstimator(trun, weights=cfg.get('transformer_weights', 'best'),
-                                      device=device)       # also checks the start mode
+                                      device=device, gripper=gripper)  # checks mode + gripper
+        self.gripper = self.guide.gripper
         if self.guide.variant != self.variant:
             raise ValueError(f"{trun} is a '{self.guide.variant}' run, not '{self.variant}'")
         mode = cfg.get('start_mode', self.guide.cfg.get('start_mode', 'approach'))
@@ -236,7 +246,7 @@ class ProPPushEstimator:
         return cls(diffusion_run(variant, root), **kw)
 
     def describe(self):
-        return (f"[{self.variant} / ProPPush] {self.weights}\n"
+        return (f"[{self.variant} / ProPPush, gripper {self.gripper}] {self.weights}\n"
                 f"    Transformer {self.guide.weights}\n"
                 f"    {self.n_z} samples x {self.sched.T} reverse steps, context "
                 f"{self.cfg['x_dim']} (concat cond {self.concat}), trained with velocity "

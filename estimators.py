@@ -62,9 +62,34 @@ try:
 except ImportError:            # an old consts.py: the approach runs, as before
     START_MODE, PHYPUSH_REPO = "approach", os.path.expanduser("~/phypush_mujoco")
     MODEL_TAG = {"approach": "data_cube_closed_gripper_multi_angle_mjx__noisy"}
-DEFAULT_CKPT_ROOT = os.path.expanduser(os.environ.get(
-    "PHYPUSH_CKPT_ROOT",
-    os.path.join(PHYPUSH_REPO, "phypush", "results", "checkpoints", MODEL_TAG[START_MODE])))
+try:
+    from .consts import model_tag
+except ImportError:            # consts.py from before 2026-12-10: no opened-gripper models
+    def model_tag(mode=None, gripper="closed"):
+        if gripper != "closed":
+            raise KeyError("consts.py has no MODEL_TAG_OPENED / model_tag(): copy the "
+                           "2026-12-10 consts.py additions for the opened-gripper models")
+        return MODEL_TAG[mode or START_MODE]
+try:
+    from .consts import GRIPPER_MODE
+except ImportError:
+    GRIPPER_MODE = "closed"
+
+# The gripper state whose models load by default: GRIPPER_MODE, or closed for "both"
+# (collect_estimate.py then loads the opened set as well, load_estimators(gripper=...)).
+DEFAULT_GRIPPER = "opened" if GRIPPER_MODE == "opened" else "closed"
+
+
+def ckpt_root(gripper=None):
+    """<PHYPUSH_REPO>/phypush/results/checkpoints/<model_tag(START_MODE, gripper)>.
+    PHYPUSH_CKPT_ROOT (closed) / PHYPUSH_CKPT_ROOT_OPENED (opened) override it."""
+    gripper = gripper or DEFAULT_GRIPPER
+    env = os.environ.get("PHYPUSH_CKPT_ROOT" + ("" if gripper == "closed" else "_OPENED"))
+    return os.path.expanduser(env or os.path.join(
+        PHYPUSH_REPO, "phypush", "results", "checkpoints", model_tag(START_MODE, gripper)))
+
+
+DEFAULT_CKPT_ROOT = ckpt_root()
 
 # Weights inside a run folder: best | last | epoch<N> | an explicit path.
 # "best" is what evaluate.py / evaluate_real.py use by default.
@@ -471,7 +496,7 @@ class PhyPushEstimator:
     """One trained run: its config, its standardization, its weights."""
     backend = "transformer"
 
-    def __init__(self, run_dir, weights=DEFAULT_WEIGHTS, device=None):
+    def __init__(self, run_dir, weights=DEFAULT_WEIGHTS, device=None, gripper=None):
         self.run_dir = os.path.abspath(os.path.expanduser(run_dir))
         with open(os.path.join(self.run_dir, "config.json")) as f:
             self.cfg = json.load(f)
@@ -480,6 +505,10 @@ class PhyPushEstimator:
         if self.start_mode != START_MODE:
             raise ValueError(f"run trained on {self.start_mode} pushes, consts.START_MODE "
                              f"is {START_MODE}: {self.run_dir}")
+        self.gripper = cfg.get("gripper", "closed")           # runs before 2026-12-10
+        if gripper and self.gripper != gripper:
+            raise ValueError(f"run trained on {self.gripper}-gripper pushes, {gripper} "
+                             f"wanted: {self.run_dir}")
         self.variant = cfg["input_variant"]
         self.seq_len = int(cfg["seq_len"])
         self.trained_noise_sigma = float(cfg.get("vel_noise_sigma", 0.0) or 0.0)
@@ -514,14 +543,15 @@ class PhyPushEstimator:
 
     @classmethod
     def from_variant(cls, variant, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGHTS,
-                     device=None):
-        return cls(find_run(variant, root), weights=weights, device=device)
+                     device=None, gripper=None):
+        return cls(find_run(variant, root), weights=weights, device=device, gripper=gripper)
 
     def describe(self):
         noise = (f"trained with velocity noise sigma {self.trained_noise_sigma:.6f} m/s "
                  f"(not injected at deployment)" if self.trained_noise_sigma > 0
                  else "trained without velocity noise")
-        lines = [f"[{self.variant} / PhyPush, {self.start_mode}] {self.weights}",
+        lines = [f"[{self.variant} / PhyPush, {self.start_mode}, gripper {self.gripper}] "
+                 f"{self.weights}",
                  f"    inputs {self.real_columns}, cond_dim {self.cfg['cond_dim']}, "
                  f"seq_len {self.seq_len}, {noise}"]
         if self.stats is not None:
@@ -599,8 +629,8 @@ class PhyPushEstimator:
 # =============================================================================
 # SEVERAL ESTIMATORS
 # =============================================================================
-def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGHTS,
-                    device=None, verbose=True, backends=None):
+def load_estimators(variants=None, root=None, weights=DEFAULT_WEIGHTS,
+                    device=None, verbose=True, backends=None, gripper=None):
     """{key: estimator} for every variant that loads: '<variant>' for PhyPush,
     '<variant>_diffusion' for ProPPush.
 
@@ -609,7 +639,11 @@ def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGH
     else consts.ESTIMATOR_BACKENDS: both | phypush | proppush.
     A variant that fails to load is reported and left out, so one missing run
     does not stop the others.
+    gripper None -> DEFAULT_GRIPPER (GRIPPER_MODE; closed for "both"): the checkpoint
+    set of that gripper state; every loaded run must have been trained on it.
     """
+    gripper = gripper or DEFAULT_GRIPPER
+    root = root or ckpt_root(gripper)
     source = "argument"
     if variants is None:
         env = os.environ.get("ESTIMATOR_VARIANTS", "").split()
@@ -617,7 +651,7 @@ def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGH
         source = "ESTIMATOR_VARIANTS env" if env else VARIANTS_SOURCE
     bank = {}
     if verbose:
-        print(f"[estimators] start mode: {START_MODE}")
+        print(f"[estimators] start mode: {START_MODE}, gripper {gripper}")
         print(f"[estimators] variants: {list(variants)}  (from {source})")
         print(f"[estimators] backends: {backends or ESTIMATOR_BACKENDS}")
         print(f"[estimators] root    : {root}")
@@ -631,7 +665,7 @@ def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGH
             want.append(v)
             try:
                 est = PhyPushEstimator.from_variant(v, root=root, weights=weights,
-                                                    device=device)
+                                                    device=device, gripper=gripper)
             except Exception as exc:                        # noqa: BLE001
                 print(f"[estimators] [skip] {v}: {type(exc).__name__}: {exc}")
                 continue
@@ -645,7 +679,7 @@ def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGH
     prop_ok = backends in ("both", "proppush")
     if prop_ok:
         try:
-            from .diffusion_estimators import ProPPushEstimator, DEFAULT_DIFF_ROOT
+            from .diffusion_estimators import ProPPushEstimator, diff_root
         except Exception as exc:                            # noqa: BLE001
             print(f"[estimators] [skip] every ProPPush variant: diffusion_estimators.py "
                   f"failed to import ({type(exc).__name__}: {exc})")
@@ -653,11 +687,12 @@ def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGH
             prop_ok = False
     if prop_ok:
         if verbose:
-            print(f"[estimators] ProPPush root: {DEFAULT_DIFF_ROOT}")
+            print(f"[estimators] ProPPush root: {diff_root(gripper)}")
         for v in variants:
             want.append(f"{v}_diffusion")
             try:
-                est = ProPPushEstimator.from_variant(v, tf_root=root, device=device)
+                est = ProPPushEstimator.from_variant(v, root=diff_root(gripper), tf_root=root,
+                                                     device=device, gripper=gripper)
             except Exception as exc:                        # noqa: BLE001
                 print(f"[estimators] [skip] {v}_diffusion: {type(exc).__name__}: {exc}")
                 continue
@@ -665,12 +700,31 @@ def load_estimators(variants=None, root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGH
             if verbose:
                 print(est.describe())
     if verbose:
+        print(loaded_folders(bank, gripper))
         print(f"[estimators] {len(bank)}/{len(want)} loaded: {list(bank)}")
         if backends == "both":
             half = [v for v in variants if (v in bank) != (f"{v}_diffusion" in bank)]
             if half:
                 print(f"[estimators] [note] only one half of the pair loaded for: {half}")
     return bank
+
+
+def loaded_folders(bank, gripper=None):
+    """The run folder of every loaded estimator, one per line (ProPPush: its diffusion
+    run and the frozen PhyPush run inside it), plus the weight file used."""
+    lines = ["=" * 78, f" LOADED MODEL FOLDERS  (start mode {START_MODE}, gripper "
+                       f"{gripper or DEFAULT_GRIPPER})", "=" * 78]
+    for k, est in bank.items():
+        if getattr(est, "backend", "") == "diffusion":
+            lines.append(f"  {k:<28} ProPPush {est.run_dir}")
+            lines.append(f"  {'':<28}   weights {os.path.basename(est.weights)}")
+            lines.append(f"  {'':<28}   PhyPush {est.guide.run_dir}  "
+                         f"({os.path.basename(est.guide.weights)})")
+        else:
+            lines.append(f"  {k:<28} PhyPush  {est.run_dir}")
+            lines.append(f"  {'':<28}   weights {os.path.basename(est.weights)}")
+    lines.append("=" * 78)
+    return "\n".join(lines)
 
 
 def estimate_all(bank, window):

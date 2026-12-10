@@ -23,8 +23,12 @@ code, not a copy. The difference is a callback after every saved push, which:
      data_estimate/estimates/gripper_<mode>/<pair>/intersection_<session>/<variant>_gripper_<state>_{log,linear}.png
      (estimate_intersection.py, multipush_gain.py's figure).
 
-The callback runs after the push, while the robot is stationary, so it never
-delays the 100 Hz control loop. If it fails, the error is printed and the
+All of steps 1-6 live in online_estimation.py (OnlineEstimator), which the simulation
+driver collect_estimate_sim.py uses too, so real and simulated sessions write the same
+files. By default (ESTIMATE_PROCESS=worker) all of it runs in a separate, lower-priority
+process: the robot process only hands each saved push over and moves on, so the
+estimation can never hold up the robot connection. ESTIMATE_PROCESS=inline runs it in
+the robot process after the push, as before. If it fails, the error is printed and the
 collection carries on; the push data is already on disk by then.
 
 Run from ~/panda-py:
@@ -46,17 +50,13 @@ pairs) | phypush | proppush, or ESTIMATOR_BACKENDS=... for one run. In the figur
 pair shares its colour: PhyPush circles, ProPPush squares with the interval bar.
 """
 
-import csv
 import os
 import time
 
-import numpy as np
-import matplotlib.pyplot as plt
-
 from .collect_multi_angle_data import run_random_poses
 from .consts import OBJ_SURFACE_PAIR, M_GT, MU_GT, START_MODE, GRIPPER_MODE
-from .estimators import load_estimators, estimate_all, DEFAULT_CKPT_ROOT, DEFAULT_WEIGHTS
-from .plot_estimate_polar import make_polar
+from .estimators import load_estimators, DEFAULT_WEIGHTS
+from .online_estimation import OnlineEstimator
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -93,362 +93,145 @@ INTERSECTION = os.environ.get("INTERSECTION", "push").lower()
 INTERSECTION_HDR = float(os.environ.get("INTERSECTION_HDR", 0.90))     # region mass
 INTERSECTION_ALPHA = float(os.environ.get("INTERSECTION_ALPHA", 1.0))  # product tempering
 
+# One figure per variant as well (consts.SAVE_EACH_LINE; env SAVE_EACH_LINE=1/0 overrides):
+# .../estimates_<session>_lines/<variant>.png with that variant's PhyPush and ProPPush
+# lines, next to the estimates_<session>.png that holds all lines.
+try:
+    from .consts import SAVE_EACH_LINE as _SAVE_EACH_LINE
+except ImportError:
+    _SAVE_EACH_LINE = False
+SAVE_EACH_LINE = (os.environ.get("SAVE_EACH_LINE", str(_SAVE_EACH_LINE)).strip().lower()
+                  in ("1", "true", "on", "yes"))
+
+# Where the estimation runs:
+#   "worker" (default)  a separate process at lower CPU priority; the robot process only
+#                       hands each saved push over, so torch, matplotlib and the figures
+#                       never compete with the robot connection (libfranka UDP timeouts)
+#   "inline"            in the robot process after each push (the old way)
+ESTIMATE_PROCESS = os.environ.get("ESTIMATE_PROCESS", "worker").strip().lower()
+ESTIMATE_NICE = int(os.environ.get("ESTIMATE_NICE", 10))
+
 SESSION = time.strftime("%Y%m%d-%H%M%S")
-
-
-def session_polar(verbose):
-    """This session's polar charts. Never raises: a plotting failure must not
-    take the collection down."""
-    out = os.path.join(ESTIMATES_DIR, OBJ_SURFACE_PAIR,
-                       f"polar_{SESSION}")
-    try:
-        paths = make_polar(root=ESTIMATES_DIR,
-                           out_dir=out, sessions=[SESSION], verbose=verbose)
-        if not verbose:
-            print(f"  -> {out}{os.sep}  ({len(paths)} polar image(s))")
-    except (Exception, SystemExit) as exc:                  # noqa: BLE001
-        print(f"  [polar] skipped: {type(exc).__name__}: {exc}")
-
-
-def _live_enabled():
-    if LIVE_PLOT == "off":
-        return False
-    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    interactive = plt.get_backend().lower() not in ("agg", "pdf", "svg", "ps",
-                                                    "cairo", "template")
-    if LIVE_PLOT == "on" and not (has_display and interactive):
-        print(f"[live plot] LIVE_PLOT=on but no display / interactive backend "
-              f"({plt.get_backend()}); writing the PNG only.")
-    return has_display and interactive
-
-
-# =============================================================================
-# SEQUENTIAL FIGURE
-# =============================================================================
-class EstimatePlot:
-    """Estimates push by push, one line per variant, ground truth dashed.
-
-    (a) mass estimate per push      (b) mu estimate per push
-    (c) the velocity window each estimate was made from; the latest is bold.
-    Filled markers: gripper closed. Hollow: gripper opened (the noisy runs were
-    trained on closed-gripper simulation, so opened pushes are off-distribution).
-    """
-
-    def __init__(self, variants, live):
-        self.variants = list(variants)
-        self.live = live
-        self.pushes = []            # dicts: idx, label, closed, vel, est{variant: (m, mu)}
-        # a PhyPush / ProPPush pair shares its colour; ProPPush is drawn with squares
-        cmap = plt.get_cmap("tab10")
-        base = list(dict.fromkeys(v[:-len("_diffusion")] if v.endswith("_diffusion") else v
-                                  for v in self.variants))
-        self.color = {v: cmap(base.index(v[:-len("_diffusion")] if v.endswith("_diffusion")
-                                          else v) % 10) for v in self.variants}
-        self.marker = {v: "s" if v.endswith("_diffusion") else "o" for v in self.variants}
-        self.fig = plt.figure(figsize=(13, 11))
-        gs = self.fig.add_gridspec(3, 1, height_ratios=[1.0, 1.0, 0.85], hspace=0.42)
-        self.ax_m = self.fig.add_subplot(gs[0])
-        self.ax_mu = self.fig.add_subplot(gs[1], sharex=self.ax_m)
-        self.ax_v = self.fig.add_subplot(gs[2])
-        if self.live:
-            plt.show(block=False)
-
-    def add(self, result, estimates):
-        est = {v: (r["m_est"], r["mu_est"]) for v, r in estimates.items()
-               if "error" not in r}
-        band = {v: ((r["m_lo"], r["m_hi"]), (r["mu_lo"], r["mu_hi"]))
-                for v, r in estimates.items() if "error" not in r and "m_lo" in r}
-        k = len(self.pushes) + 1
-        self.pushes.append(dict(
-            idx=k, closed=result["gripper_closed"],
-            label=f"{k}\nT{result['run_id']}{'C' if result['gripper_closed'] else 'O'}\n"
-                  f"{result['push_angle_deg']:+.0f}°",
-            vel=np.asarray(result["window"]["v_local_z"], float), est=est, band=band))
-
-    def draw(self, path):
-        P = self.pushes
-        x = np.array([p["idx"] for p in P])
-        for ax, j, name, gt, unit in ((self.ax_m, 0, "mass", M_GT, " [kg]"),
-                                      (self.ax_mu, 1, r"$\mu$", MU_GT, "")):
-            ax.clear()
-            ax.axhline(gt, color="k", ls="--", lw=1.6, label=f"ground truth {gt:g}")
-            for v in self.variants:
-                y = np.array([p["est"][v][j] if v in p["est"] else np.nan for p in P])
-                if not np.isfinite(y).any():
-                    continue
-                ls = "--" if v.endswith("_diffusion") else "-"
-                ax.plot(x, y, ls, color=self.color[v], lw=1.2, alpha=0.6)
-                closed = np.array([p["closed"] for p in P])
-                ax.plot(x[closed], y[closed], self.marker[v], color=self.color[v], ms=7,
-                        label=f"{v}  latest {y[-1]:.3f}" if np.isfinite(y[-1]) else v)
-                ax.plot(x[~closed], y[~closed], self.marker[v], mfc="none", mec=self.color[v],
-                        mew=1.6, ms=7)
-                # ProPPush: the 95 % interval of its samples, as a bar
-                lo = np.array([p["band"][v][j][0] if v in p.get("band", {}) else np.nan
-                               for p in P])
-                hi = np.array([p["band"][v][j][1] if v in p.get("band", {}) else np.nan
-                               for p in P])
-                ok = np.isfinite(lo) & np.isfinite(y)
-                if ok.any():
-                    ax.errorbar(x[ok] + 0.08, y[ok], yerr=[y[ok] - lo[ok], hi[ok] - y[ok]],
-                                fmt="none", ecolor=self.color[v], elinewidth=1.0,
-                                capsize=2, alpha=0.7)
-            ax.set_ylabel(f"estimated {name}{unit}")
-            ax.grid(alpha=0.3)
-            ax.set_xticks(x)
-            ax.set_xticklabels([p["label"] for p in P], fontsize=7)
-            ax.set_xlim(0.5, max(len(P), 1) + 0.5)
-        self.ax_m.set_title("(a) mass estimate per push   "
-                            "(filled = gripper closed, hollow = gripper opened; "
-                            "pair = one colour: PhyPush o, ProPPush s + 95 % interval)",
-                            loc="left")
-        self.ax_mu.set_title(r"(b) $\mu$ estimate per push", loc="left")
-        self.ax_m.legend(fontsize=7, ncol=1, loc="upper left",
-                         bbox_to_anchor=(1.005, 1.0), borderaxespad=0)
-
-        ax = self.ax_v
-        ax.clear()
-        for p in P[:-1]:
-            ax.plot(p["vel"], color="0.6", lw=0.8, alpha=0.5)
-        if P:
-            ax.plot(P[-1]["vel"], color="tab:red", lw=2.0,
-                    label=f"latest push ({P[-1]['label'].replace(chr(10), ' ')})")
-            ax.plot([], [], color="0.6", label="earlier pushes")
-            ax.legend(fontsize=8, loc="best")
-        ax.set_xlabel("timestep in the 60-step inference window (10 ms)"
-                      + ("" if START_MODE == "approach" else
-                         "; step 0 = push start + window offset"))
-        ax.set_ylabel("v_local_z [m/s]")
-        ax.set_title("(c) the velocity window each estimate was made from "
-                     "(raw: no noise added)", loc="left")
-        ax.grid(alpha=0.3)
-
-        self.fig.suptitle(f"PhyPush / ProPPush online estimates ({START_MODE} start)  --  "
-                          f"{OBJ_SURFACE_PAIR}   "
-                          f"(m {M_GT:g} kg, $\\mu$ {MU_GT:g})   --   "
-                          f"{len(P)} push(es), session {SESSION}",
-                          fontsize=12, fontweight="bold")
-        self.fig.subplots_adjust(left=0.07, right=0.78, top=0.93, bottom=0.06)
-        self.fig.savefig(path, dpi=110)
-        if self.live:
-            plt.figure(self.fig.number)       # pause() redraws the CURRENT figure
-            self.fig.canvas.draw_idle()
-            plt.pause(0.05)
-
-
-# =============================================================================
-# THE CALLBACK
-# =============================================================================
-class OnlineEstimator:
-    """on_saved callback for run_random_poses: estimate, log, plot."""
-
-    CSV_FIELDS = ["session", "push_index", "trial", "timestamp", "start_mode",
-                  "gripper_closed", "action_0", "push_angle_deg", "obj_surface_pair",
-                  "m_gt", "mu_gt", "variant", "backend", "m_est", "mu_est",
-                  "abs_mass_err", "abs_mu_err", "m_lo", "m_hi", "mu_lo", "mu_hi",
-                  "m_std", "mu_std", "m_tf", "mu_tf",
-                  "z_arm", "z_warn", "error", "checkpoint", "data_csv"]
-
-    def __init__(self, bank):
-        self.bank = bank
-        self.plot = EstimatePlot(bank.keys(), live=_live_enabled())
-        self.rows = []
-        self.n = 0
-        self.prop = []          # ProPPush pushes: trial, angle, closed, {variant: samples}
-
-    def _out_dir(self):
-        return os.path.join(ESTIMATES_DIR, OBJ_SURFACE_PAIR)
-
-    def save_samples(self):
-        """Every ProPPush push's draws, in multipush_gain.py's npz layout."""
-        if not self.prop:
-            return None
-        vs = sorted({v for p in self.prop for v in p["samples"]})
-        nz = max(len(s) for p in self.prop for s in p["samples"].values())
-        arr = {}
-        for v in vs:
-            a = np.full((len(self.prop), nz, 2), np.nan, np.float32)
-            for k, p in enumerate(self.prop):
-                if v in p["samples"]:
-                    s = p["samples"][v]
-                    a[k, :len(s)] = s
-            arr[f"samples__{v}"] = a
-        dom = [OBJ_SURFACE_PAIR + ("" if p["closed"] else "_gripper_opened") for p in self.prop]
-        path = os.path.join(self._out_dir(), f"estimates_{SESSION}_samples.npz")
-        np.savez_compressed(
-            path, domain=np.array(dom), push_angle_deg=np.array([p["angle"] for p in self.prop]),
-            run=np.array([f"trial{p['trial']}" for p in self.prop]),
-            gripper_closed=np.array([int(p["closed"]) for p in self.prop]),
-            m_gt=np.full(len(self.prop), M_GT), mu_gt=np.full(len(self.prop), MU_GT),
-            start_mode=START_MODE, session=SESSION, **arr)
-        return path
-
-    def draw_intersections(self, verbose=True):
-        """One figure pair per ProPPush variant and gripper state. Never raises."""
-        if not self.prop:
-            return
-        try:
-            from .estimate_intersection import session_figure
-        except Exception as exc:                            # noqa: BLE001
-            print(f"  [intersection] skipped: {type(exc).__name__}: {exc}")
-            return
-        out = os.path.join(self._out_dir(), f"intersection_{SESSION}")
-        vs = [v for v in self.bank if any(v in p["samples"] for p in self.prop)]
-        for closed in (True, False):
-            ps = [p for p in self.prop if p["closed"] == closed]
-            if not ps:
-                continue
-            g = "closed" if closed else "opened"
-            for v in vs:
-                items = [p for p in ps if v in p["samples"]]
-                if not items:
-                    continue
-                try:
-                    res = session_figure(
-                        [p["samples"][v] for p in items], [p["angle"] for p in items],
-                        M_GT, MU_GT, out, f"{v}_gripper_{g}",
-                        f"{OBJ_SURFACE_PAIR}   {v[:-len('_diffusion')]} (ProPPush), "
-                        f"gripper {g}, {START_MODE} start, session {SESSION}",
-                        q=INTERSECTION_HDR, alpha=INTERSECTION_ALPHA,
-                        trials=[p["trial"] for p in items])
-                except Exception as exc:                    # noqa: BLE001
-                    print(f"  [intersection] {v} ({g}) failed: {type(exc).__name__}: {exc}")
-                    continue
-                if verbose:
-                    b = res["bounds"]
-                    state = ("EMPTY" if res["inter_empty"] else
-                             "holds truth" if res["inter_has_truth"] else "misses truth")
-                    rng_txt = (f"  m {b['m'][0]:.3f}-{b['m'][1]:.3f} kg, mu "
-                               f"{b['mu'][0]:.3f}-{b['mu'][1]:.3f}" if b else "")
-                    print(f"  [intersection] {v:<28} {g:<6} {len(items):>2} angle(s): "
-                          f"{state}; {res['n_hit']}/{res['n_angles']} regions hold the truth"
-                          f"{rng_txt}")
-        if verbose:
-            print(f"  -> {out}{os.sep}")
-
-    def __call__(self, result):
-        self.n += 1
-        t0 = time.monotonic()
-        ests = estimate_all(self.bank, result["window"])
-        t_est = time.monotonic() - t0
-        # One CSV and one figure per session, under estimates/gripper_<GRIPPER_MODE>/.
-        out_dir = os.path.join(ESTIMATES_DIR, OBJ_SURFACE_PAIR)
-        os.makedirs(out_dir, exist_ok=True)
-
-        print(f"\n--- PhyPush / ProPPush estimates ({START_MODE}), push {self.n} "
-              f"(trial {result['run_id']}, "
-              f"{'closed' if result['gripper_closed'] else 'opened'}, "
-              f"{result['push_angle_deg']:+.1f} deg) ---")
-        print(f"  {'estimator':<28}{'m_est':>9}{'|err|':>8}{'mu_est':>9}{'|err|':>8}"
-              f"   {'95% interval (ProPPush)':<37}arm input z")
-        print(f"  {'ground truth':<28}{M_GT:>9.3f}{'':>8}{MU_GT:>9.4f}")
-        new_rows = []
-        for v, r in ests.items():
-            row = dict(session=SESSION, push_index=self.n, trial=result["run_id"],
-                       timestamp=result["timestamp"], start_mode=START_MODE,
-                       backend=getattr(self.bank[v], "backend", "transformer"),
-                       gripper_closed=int(result["gripper_closed"]),
-                       action_0=result["action_0"],
-                       push_angle_deg=round(result["push_angle_deg"], 4),
-                       obj_surface_pair=OBJ_SURFACE_PAIR, m_gt=M_GT, mu_gt=MU_GT,
-                       variant=v, checkpoint=self.bank[v].weights,
-                       data_csv=os.path.join(result["csv_dir"],
-                                             f"{result['base']}_100steps.csv"))
-            if "error" in r:
-                row["error"] = r["error"]
-                print(f"  {v:<28}  [error] {r['error']}")
-            else:
-                z = "; ".join(f"{c}={val:+.2f}" for c, val in r["z"].items())
-                for k in ("m_lo", "m_hi", "mu_lo", "mu_hi", "m_std", "mu_std",
-                          "m_tf", "mu_tf"):
-                    if k in r:
-                        row[k] = r[k]
-                row.update(m_est=r["m_est"], mu_est=r["mu_est"],
-                           abs_mass_err=abs(r["m_est"] - M_GT),
-                           abs_mu_err=abs(r["mu_est"] - MU_GT),
-                           z_arm=z, z_warn=int(r["z_warn"]), error="")
-                flag = "  <-- outside training range" if r["z_warn"] else ""
-                band = (f"m [{r['m_lo']:.3f}, {r['m_hi']:.3f}] mu [{r['mu_lo']:.3f}, "
-                        f"{r['mu_hi']:.3f}]" if "m_lo" in r else "")
-                print(f"  {v:<28}{r['m_est']:>9.3f}{abs(r['m_est'] - M_GT):>8.3f}"
-                      f"{r['mu_est']:>9.4f}{abs(r['mu_est'] - MU_GT):>8.4f}"
-                      f"   {band:<37}{z or '-'}{flag}")
-            new_rows.append(row)
-        self.rows += new_rows
-
-        csv_path = os.path.join(out_dir, f"estimates_{SESSION}.csv")
-        new_file = not os.path.exists(csv_path)
-        with open(csv_path, "a", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
-            if new_file:
-                w.writeheader()
-            w.writerows(new_rows)
-
-        self.plot.add(result, ests)
-        png = os.path.join(out_dir, f"estimates_{SESSION}.png")
-        self.plot.draw(png)
-        print(f"  -> {csv_path}\n  -> {png}")
-
-        smp = {v: r["samples"] for v, r in ests.items()
-               if "error" not in r and r.get("samples") is not None}
-        if smp:
-            self.prop.append(dict(trial=result["run_id"], angle=float(result["push_angle_deg"]),
-                                  closed=bool(result["gripper_closed"]), samples=smp))
-            try:
-                print(f"  -> {self.save_samples()}")
-            except Exception as exc:                        # noqa: BLE001
-                print(f"  [samples] not saved: {type(exc).__name__}: {exc}")
-            if INTERSECTION == "push":
-                self.draw_intersections()
-        print(f"  [time] estimation {t_est:.1f} s, everything after the push "
-              f"{time.monotonic() - t0:.1f} s")
-        if POLAR == "push":
-            session_polar(verbose=False)
-
-    def summary(self):
-        ok = [r for r in self.rows if not r.get("error")]
-        if not ok:
-            print("\nNo estimates were made.")
-            return
-        print(f"\n{'=' * 78}\n PhyPush estimates over the session  "
-              f"({OBJ_SURFACE_PAIR}, m {M_GT:g}, mu {MU_GT:g})\n{'=' * 78}")
-        print(f"  {'estimator':<28}{'grip':>7}{'n':>4}{'mean m':>9}{'MAE m':>8}"
-              f"{'mean mu':>9}{'MAE mu':>8}")
-        for v in self.bank:
-            for closed, name in ((1, "closed"), (0, "opened")):
-                sel = [r for r in ok if r["variant"] == v and r["gripper_closed"] == closed]
-                if not sel:
-                    continue
-                m = np.array([r["m_est"] for r in sel])
-                mu = np.array([r["mu_est"] for r in sel])
-                print(f"  {v:<28}{name:>7}{len(sel):>4}{m.mean():>9.3f}"
-                      f"{np.abs(m - M_GT).mean():>8.3f}{mu.mean():>9.4f}"
-                      f"{np.abs(mu - MU_GT).mean():>8.4f}")
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
-def main():
-    # Models load BEFORE the robot connects: torch import, CUDA start-up and the
-    # weight files take seconds, which must not happen between two pushes.
-    bank = load_estimators(root=DEFAULT_CKPT_ROOT, weights=DEFAULT_WEIGHTS)
-    if not bank:
-        raise SystemExit("No estimator could be loaded; check PHYPUSH_CKPT_ROOT.")
-    online = OnlineEstimator(bank)
+def load_banks():
+    """The models of the gripper state(s) pushed (consts.model_tag): "closed" / "opened"
+    load that set; "both" loads both, and every push uses its own state's models."""
+    states = ("closed", "opened") if GRIPPER_MODE == "both" else (GRIPPER_MODE,)
+    banks = {}
+    for g in states:
+        banks[g] = load_estimators(weights=DEFAULT_WEIGHTS, gripper=g)
+        if not banks[g]:
+            raise SystemExit(f"No {g}-gripper estimator could be loaded; check consts.MODEL_TAG"
+                             f"{'' if g == 'closed' else '_OPENED'} and the checkpoints.")
+    return {g: banks.get(g) for g in ("closed", "opened")}
+
+
+def make_online(banks):
+    online = _make_online(banks)
+    # the loaded model folders, next to the session's estimates
+    try:
+        from .estimators import loaded_folders
+        os.makedirs(online.out_dir, exist_ok=True)
+        path = os.path.join(online.out_dir, f"models_{SESSION}.txt")
+        with open(path, "w") as f:
+            for g, b in banks.items():
+                if b:
+                    f.write(loaded_folders(b, g) + "\n")
+        print(f"[estimators] model folders written to {path}")
+    except Exception as exc:                                # noqa: BLE001
+        print(f"[estimators] model list not written: {type(exc).__name__}: {exc}")
+    return online
+
+
+def _make_online(banks):
+    return OnlineEstimator(None, ESTIMATE_DATA_DIR, OBJ_SURFACE_PAIR, M_GT, MU_GT,
+                           start_mode=START_MODE, gripper_dir=GRIPPER_DIR,
+                           session=SESSION, source="real", live=LIVE_PLOT, polar=POLAR,
+                           intersection=INTERSECTION, hdr=INTERSECTION_HDR,
+                           alpha=INTERSECTION_ALPHA, vel_note="raw: no noise added",
+                           banks=banks, save_each_line=SAVE_EACH_LINE)
+
+
+def _worker(q_in, q_ready, session):
+    """The estimation process (ESTIMATE_PROCESS=worker): loads the models, then
+    estimates / logs / plots every push it receives, at low CPU priority, while the
+    main process only drives the robot. Ctrl-C is left to the main process: after
+    it stops the robot, the worker still finishes the pushes already sent."""
+    import signal
+    global SESSION
+    SESSION = session                     # the same session name as the main process
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        os.nice(ESTIMATE_NICE)
+    except (AttributeError, OSError):
+        pass
+    try:
+        online = make_online(load_banks())
+    except BaseException as exc:          # noqa: BLE001  (SystemExit included)
+        q_ready.put(f"{type(exc).__name__}: {exc}")
+        return
+    q_ready.put(("ready", online.out_dir))
+    while True:
+        result = q_in.get()
+        if result is None:
+            break
+        try:
+            online(result)
+        except Exception as exc:          # noqa: BLE001
+            print(f"[estimation] push {result.get('run_id')} failed: {type(exc).__name__}: {exc}")
+    online.finish(hold=LIVE_PLOT_HOLD)
+
+
+def main_inline():
+    """Estimation in the robot process, after each push (the old way)."""
+    online = make_online(load_banks())
     print(f"\nData root for this session: {ESTIMATE_DATA_DIR}")
-    print(f"Estimates for this session: {os.path.join(ESTIMATES_DIR, OBJ_SURFACE_PAIR)}")
+    print(f"Estimates for this session: {online.out_dir}")
     try:
         run_random_poses(save_dir=ESTIMATE_DATA_DIR, on_saved=online)
     finally:
-        online.summary()
-        if POLAR in ("end", "push") and online.rows:
-            session_polar(verbose=True)
-        if INTERSECTION == "end" and online.prop:
-            online.draw_intersections()
-    if online.plot.live and LIVE_PLOT_HOLD and online.rows:
-        print("\nClose the estimate window to exit.")
-        plt.show()
+        online.finish(hold=LIVE_PLOT_HOLD)
+
+
+def main_worker():
+    """Estimation in a separate process: the robot process hands each saved push over
+    (a few kB) and goes straight on; the robot connection never waits for torch,
+    matplotlib or the polar / intersection figures."""
+    import multiprocessing as mp
+    ctx = mp.get_context("spawn")         # a fresh interpreter: no forked torch / CUDA state
+    q_in, q_ready = ctx.Queue(), ctx.Queue()
+    proc = ctx.Process(target=_worker, args=(q_in, q_ready, SESSION), name="estimation")
+    proc.start()
+    # Models load BEFORE the robot connects; a load error stops here.
+    msg = q_ready.get()
+    if not (isinstance(msg, tuple) and msg[0] == "ready"):
+        proc.join()
+        raise SystemExit(f"[estimation] the estimation process could not start: {msg}")
+    print(f"\n[estimation] running in a separate process (pid {proc.pid}, nice +{ESTIMATE_NICE})")
+    print(f"Data root for this session: {ESTIMATE_DATA_DIR}")
+    print(f"Estimates for this session: {msg[1]}")
+
+    def hand_over(result):
+        q_in.put(result)
+
+    try:
+        run_random_poses(save_dir=ESTIMATE_DATA_DIR, on_saved=hand_over)
+    finally:
+        q_in.put(None)
+        print("\n[estimation] robot done; waiting for the estimation process to finish "
+              "the remaining pushes and the end-of-session figures ...")
+        proc.join()
+
+
+def main():
+    if ESTIMATE_PROCESS == "worker":
+        main_worker()
+    else:
+        main_inline()
 
 
 if __name__ == "__main__":
